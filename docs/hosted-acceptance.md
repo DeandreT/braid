@@ -201,10 +201,14 @@ pass, the stage:
    `no-new-privileges`, and print `BraidMappingEndpointReady`. With `service`, no container of the
    stack may mount the Docker socket.
 5. Calls it with the regression case's inputs and parameters. Each completed call must name its
-   release, build and artifact, and both outputs must equal independently authored bytes at the
+   request, release, build, mapping revision and artifact, and both outputs must equal independently authored bytes at the
    call's own clock. A retry under the same request ID must return identical bytes, marked as
    replayed, with no new ledger audit. A second activation and then a rollback to the first
-   release must each serve the next call. Tokens for another audience and expired tokens are
+   release must each serve the next call. The ledger must identify the completed invocation and
+   rollback source. An unqualified activation and a misconfigured, unpublished candidate must leave
+   the existing endpoint serving the rolled-back release. The first request must still replay its
+   original bytes. This checks local recovery; the candidate does not receive ingress traffic.
+   Tokens for another audience and expired tokens are
    refused with `401`. After the grant is revoked, a new call and a replay are refused with `403`.
 6. Stops the endpoint. It must exit 0. With `docker`, no compiled-runtime container may remain;
    with `service`, every service replica must still be healthy.

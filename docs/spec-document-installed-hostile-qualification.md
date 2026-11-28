@@ -86,7 +86,7 @@ resource and shutdown-race classes with their separate filters below.
 
 Encrypted fixtures are embedded in the test source and rechecked by length/hash.
 They must return `Unsupported / legacy-or-encrypted-office` with empty chunks
-and correct binding. The fixture password is `braid-fixture-only`, not a credential.
+and correct binding. The public test password embedded in both fixtures is `weft-fixture-only`.
 
 Settlement combines `/proc/self/task/*/children` with the complete namespace
 census. Deadline checks use the runner's original cleanup deadline.

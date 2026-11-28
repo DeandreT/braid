@@ -42,8 +42,9 @@ Run `catalog-receiver-control.mjs MODE` once per fresh packaged fixture for `suc
 Use the retained transfer from packaged commit `06766b14`: the wrapper verifies the complete `publications/server` tree (including `wwwroot`), and `runtime/dotnet` against pinned file inventories. `workspace/node_modules` must be the matching lock-verified install. Keep the fixture scratch parent private and its absolute name short enough for Chromium's Unix sockets. With the already admitted paired binary and bundle digests exported (see README):
 
 ```bash
-export BRAID_PACKET=/home/deandre/Downloads/braid-4-catalog-evidence/transfer
-D=/mnt/perok/build/braid/issue5-native.3dtXZPXI
+: "${BRAID_PACKET:?set the absolute path of the verified catalog transfer}"
+export BRAID_PACKET
+D=${BRAID_NATIVE_BUILD_ROOT:?set the absolute path of the admitted browser and driver build}
 export BRAID_CHROME="$D/tree/chromium-157.0.8090.0/out/CspProbe/chrome"
 export BRAID_DRIVER="$D/artifacts/driver-src/packages/playwright-core"
 export BRAID_SCRATCH="$D/ltmp"

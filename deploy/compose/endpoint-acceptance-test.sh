@@ -169,11 +169,11 @@ fi
 sql() {
   compose exec -T postgres psql -U postgres -d braid -At -c "$1"
 }
-mapfile -t builds < <(sql "SELECT a.project_id||' '||a.mapping_id||' '||a.build_id||' '||a.environment_id||' '||a.environment_version||' '||r.artifact_digest
+mapfile -t builds < <(sql "SELECT a.project_id||' '||a.mapping_id||' '||a.build_id||' '||a.revision_id||' '||a.environment_id||' '||a.environment_version||' '||r.artifact_digest
   FROM braid.build_runs r JOIN braid.build_approvals a USING (organization_id,build_id)
   WHERE r.state='succeeded' AND r.organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND r.actor_id='$principal'")
 ((${#builds[@]} == 1)) || fail "expected one completed build, found ${#builds[@]}"
-read -r project_id mapping_id build_id environment_id environment_version artifact_digest <<<"${builds[0]}"
+read -r project_id mapping_id build_id revision_id environment_id environment_version artifact_digest <<<"${builds[0]}"
 # The builds compiled through the Ferrule service name its combined compiler identity, which the run
 # also measured from the service image before the stack started.
 BRAID_ENDPOINT_COMPILER_IDENTITY=sha256:$(printf 'braid.compiler-identity.v1\nnative=%s\ntoolchain=%s\n' \
@@ -184,7 +184,7 @@ BRAID_ENDPOINT_COMPILER_IDENTITY=sha256:$(printf 'braid.compiler-identity.v1\nna
 [[ $(sql "SELECT count(*) FROM braid.build_approvals WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND build_id='$build_id'
   AND position('$BRAID_ENDPOINT_COMPILER_IDENTITY' in convert_from(intent_body,'UTF8'))>0") == 1 ]] ||
   fail 'the completed build does not name the service compiler identity'
-echo "ok - completed build $build_id with artifact $artifact_digest"
+echo "ok - completed build $build_id of revision $revision_id with artifact $artifact_digest"
 
 uuid() { cat /proc/sys/kernel/random/uuid; }
 target_id=$(uuid)
@@ -236,7 +236,8 @@ for attempt in 1 2 3; do
   fail 'qualify-build'
 done
 expect qualify qualified
-[[ $(field qualify artifactSha256) == "$artifact_digest" && $(field qualify runtimeImage) == "$BRAID_COMPILED_RUNTIME_IMAGE" ]] ||
+[[ $(field qualify qualificationId) == "$qualification" && $(field qualify buildId) == "$build_id" &&
+   $(field qualify artifactSha256) == "$artifact_digest" && $(field qualify runtimeImage) == "$BRAID_COMPILED_RUNTIME_IMAGE" ]] ||
   fail 'qualification provenance'
 operator endpoint-release register register-release-target "${target[@]}"
 expect register registered
@@ -312,6 +313,7 @@ bun -e '
 retries=0
 call() {
   local name=$1 request=$2 credential=$3 attempt
+  last_request=$request
   for attempt in 1 2 3 4 5 6 7 8; do
     status=$(curl --silent --show-error --max-time 120 --output "$work/$name.body" --dump-header "$work/$name.headers" \
       --write-out '%{http_code}' --header @"$work/$credential.header" --header "Braid-Request-Id: $request" \
@@ -323,33 +325,13 @@ call() {
     sleep 3
   done
 }
-# A completed call: the release and build that ran, and outputs equal to independently authored bytes.
+# Compare with independent identities and output bytes, then log just the checked provenance.
 completed() {
   local name=$1 release=$2 replayed=$3
   [[ $status == 200 ]] || fail "$name answered $status"
-  bun -e '
-    const fs = require("fs");
-    const { createHash } = require("crypto");
-    const [body, headers, release, build, artifact, replayed] = process.argv.slice(1);
-    const fail = (message) => { console.error(message); process.exit(1); };
-    const response = JSON.parse(fs.readFileSync(body, "utf8"));
-    if (!fs.readFileSync(headers, "utf8").toLowerCase().includes(`braid-invocation-replayed: ${replayed}`)) fail("replay header");
-    if (response.schema !== "braid.mapping-invocation-response.v1" || response.releaseId !== release ||
-        response.buildId !== build || response.artifactDigest !== artifact) fail("provenance");
-    if (response.outputs.length !== 2) fail("output count");
-    const output = (name) => {
-      const item = response.outputs.find((candidate) => candidate.name === name) ?? fail(`output ${name}`);
-      const bytes = Buffer.from(item.content, "base64");
-      if (createHash("sha256").update(bytes).digest("hex") !== item.sha256) fail(`output digest ${name}`);
-      return bytes.toString("utf8");
-    };
-    const shipment = output(null);
-    const generatedAt = /"generatedAt": "([^"]+)"/.exec(shipment)?.[1] ?? fail("clock");
-    if (generatedAt.slice(0, 19) !== response.currentDateTime.slice(0, 19)) fail("clock");
-    const expected = `{\n  "orderId": "SO-1",\n  "region": "west",\n  "generatedAt": "${generatedAt}",\n  "currency": "EUR",\n  "express": true,\n  "items": [\n    {\n      "sku": "A",\n      "quantity": 2\n    },\n    {\n      "sku": "B",\n      "quantity": 9007199254740993\n    }\n  ]\n}\n`;
-    if (shipment !== expected) fail("shipment");
-    if (output("summary") !== `{\n  "lineCount": 2,\n  "region": "west"\n}\n`) fail("summary");
-  ' "$work/$name.body" "$work/$name.headers" "$release" "$build_id" "$artifact_digest" "$replayed" || fail "$name response"
+  bun "$repository/tools/hosted-acceptance/endpoint-response.mjs" "$work/$name.body" "$work/$name.headers" \
+    "$last_request" "$release" "$build_id" "$revision_id" "$artifact_digest" "$replayed" || fail "$name response"
+  echo "ok - $name request=$last_request release=$release build=$build_id revision=$revision_id artifact=$artifact_digest replayed=$replayed"
 }
 refused() {
   local name=$1 expected=$2 outcome=$3
@@ -358,13 +340,18 @@ refused() {
     fail "$name outcome"
 }
 audit() {
-  sql "SELECT count(*) FROM braid.machine_invocation_audit WHERE request_id='$1'"
+  sql "SELECT count(*) FROM braid.machine_invocation_audit WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
+    AND target_id='$target_id' AND request_id='$1'"
 }
 
 first_request=$(uuid)
 call first "$first_request" caller
 completed first "$first_release" false
 recorded=$(audit "$first_request")
+[[ $(sql "SELECT count(*) FROM braid.machine_invocation_audit WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
+  AND target_id='$target_id' AND request_id='$first_request' AND kind='completed' AND release_id='$first_release'
+  AND qualification_id='$qualification' AND build_id='$build_id' AND revision_id='$revision_id' AND artifact_digest='$artifact_digest'") == 1 ]] ||
+  fail 'the completed invocation has no matching ledger provenance'
 call retry "$first_request" caller
 completed retry "$first_release" true
 cmp -s "$work/first.body" "$work/retry.body" || fail 'the retry returned different bytes'
@@ -379,9 +366,38 @@ completed second "$second_release" false
 rollback_release=$(uuid)
 operator endpoint-release rollback rollback-release "${target[@]}" "$rollback_release" "$first_release" "$second_release"
 expect rollback activated
+[[ $(sql "SELECT count(*) FROM braid.local_releases WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
+  AND target_id='$target_id' AND release_id='$rollback_release' AND rollback_of_id='$first_release'
+  AND qualification_id='$qualification' AND phase='active'") == 1 ]] || fail 'rollback source or qualification'
 call rolled-back "$(uuid)" caller
 completed rolled-back "$rollback_release" false
 echo 'ok - a new activation, then a rollback to the first release, each served the next call'
+
+# Refusal must be the release tool's domain outcome, not a failed Compose invocation.
+refused_release=$(uuid)
+result=0
+compose run --rm --no-deps -T endpoint-release activate-release "${target[@]}" "$refused_release" "$(uuid)" "$rollback_release" \
+  >"$work/activate-unqualified.json" 2>"$work/activate-unqualified.err" || result=$?
+[[ $result == 3 && $(field activate-unqualified releaseId) == "$refused_release" ]] || fail 'unqualified release exit or identity'
+expect activate-unqualified refused
+call after-refused-activation "$(uuid)" caller
+completed after-refused-activation "$rollback_release" false
+
+# Try the same packaged service as an unpublished one-off candidate; it must reject the invalid setting.
+# Bound a regression that starts serving instead of exiting. This is local startup, not an ingress rollout.
+result=0
+timeout 90s docker compose --project-name "$project" "${files[@]}" --profile operator run --rm --no-deps -T \
+  -e BRAID_ENDPOINT_CONCURRENCY=0 endpoint >"$work/broken-candidate.log" 2>&1 || result=$?
+[[ $result == 1 ]] && grep -Fxq BraidMappingEndpointConfigurationFailed "$work/broken-candidate.log" ||
+  fail 'misconfigured candidate did not exit with its configuration failure'
+[[ $(compose ps --quiet endpoint) == "$endpoint" && $(docker inspect --format '{{.State.Health.Status}}' "$endpoint") == healthy ]] ||
+  fail 'previous endpoint is not still healthy'
+call after-failed-candidate "$(uuid)" caller
+completed after-failed-candidate "$rollback_release" false
+call replay-after-rollback "$first_request" caller
+completed replay-after-rollback "$first_release" true
+cmp -s "$work/first.body" "$work/replay-after-rollback.body" && [[ $(audit "$first_request") == "$recorded" ]] ||
+  fail 'post-rollback replay changed the recorded result or audit'
 
 call wrong-audience "$(uuid)" foreign
 refused wrong-audience 401 unauthorized

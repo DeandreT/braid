@@ -61,7 +61,7 @@
     "sha256": null
   },
   "proposedBuild": {
-    "workingDirectory": "Fresh task-owned directory on verified /mnt/perok; separate from the capture owner and all other runs.",
+    "workingDirectory": "Fresh task-owned directory on the verified qualification volume; separate from the capture owner and all other runs.",
     "argv": [
       "/usr/bin/gcc",
       "-std=c17",

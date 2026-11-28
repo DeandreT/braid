@@ -224,7 +224,13 @@ ordinary per-test context closes and final browser verification:
    freezes a separate browser-wide ticket on the original live root and
    returns `{ session, ticket }` without verifying retirement. Neither an
    empty roster nor successful context retirements proves browser-wide
-   settlement. Unrepresented producers refuse.
+   settlement. Unrepresented producers refuse. Each verified retirement
+   accounts for its original generations' acknowledged records, including
+   receipts delivered during disposal. Other live origins can own the rest
+   of a scoped prefix. At browser-end the retired total must equal the
+   epoch's journal sequence; a surplus record or credit counted twice
+   cannot be excused by an empty roster. This count check is necessary
+   in addition to native authentication of each record's ownership.
 5. The final retirement control is **failure-only**. The future owner must
    perform one ordinary browser close and require both the expected unforced
    exit of the original child and retained evidence authenticating the actual

@@ -28,6 +28,9 @@ Use this order:
 4. Use [Operations](#operations) for upgrades, rotation and recovery, and
    [live qualification](#live-qualification) to check the deployment.
 
+For local qualification of an immutable mapping endpoint without an Azure subscription,
+see the [Floci and packaged endpoint handoff](product-qualification-handoff.md).
+
 ## Platform reference
 
 `deploy/azure` describes a hosted braid environment as Bicep, using the

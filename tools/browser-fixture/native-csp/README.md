@@ -16,7 +16,7 @@ third_party/ninja/ninja -C out/CspProbe -j2 blink_unittests chrome
 unshare --user --map-current-user --net timeout 30 out/CspProbe/blink_unittests --gtest_filter=ContentSecurityPolicyTest.FixtureLocalCaptureIsNotBrowserCutoff --test-launcher-jobs=1 --test-launcher-retry-limit=0 --test-launcher-print-test-stdio=always
 ```
 
-Run builds under a storage monitor. On the Linux qualification host verify `/dev/sdb1` Btrfs on `/mnt/perok`; stop on ENOSPC, below 60 GiB free, or both below 128 MiB device-unallocated **and** below 600 MiB logical DUP metadata headroom. Retain build intermediates while developing the pair.
+Run builds under a storage monitor. Verify that the build directory is on the operator-approved Btrfs filesystem and subvolume before writing to it; a device letter alone does not identify the volume. Stop on ENOSPC, below 60 GiB free, or both below 128 MiB device-unallocated **and** below 600 MiB logical DUP metadata headroom. Retain build intermediates while developing the pair.
 
 In a separate Playwright checkout at `606ecd8b34bac100db32561b6278ffd76e5eb3cd` (`v1.64.0`), after the helper has applied `driver-launch.patch`, run `npm ci --ignore-scripts --no-audit --no-fund` then `GOMAXPROCS=2 node utils/build/build.js --disable-install` with a private npm cache and `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`. Do not substitute Playwright's default browser.
 

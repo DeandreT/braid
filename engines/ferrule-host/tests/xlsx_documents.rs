@@ -21,6 +21,7 @@ fn restricted_child_reads_a_workbook_to_json_but_refuses_the_workbook_writer() {
     let mut project: serde_json::Value = serde_json::from_slice(NATIVE).unwrap();
     project["target_options"] = serde_json::json!({"json_document":true});
     let to_json = serde_json::to_vec(&project).unwrap();
+    support::close_inherited_descriptors_on_exec();
     for (profile, mapping, bytes, expected_error) in [
         (
             xlsx_document::PROFILE,
@@ -65,7 +66,7 @@ fn restricted_child_reads_a_workbook_to_json_but_refuses_the_workbook_writer() {
             .unwrap();
         child.stdin.take().unwrap().write_all(&frame).unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
+        assert!(output.status.success(), "{profile}: {}", output.status);
         let reply = output.stdout.strip_prefix(b"BFS1").unwrap();
         let len = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
         let body: serde_json::Value = serde_json::from_slice(&reply[4..4 + len]).unwrap();
@@ -366,6 +367,7 @@ fn portable_profile_only_admits_canonical_rows_and_returns_exact_new_package() {
     let mut frame = support::framed_bytes(&serde_json::to_vec(&h).unwrap(), &native);
     frame.extend((src.len() as u32).to_be_bytes());
     frame.extend(&src);
+    support::close_inherited_descriptors_on_exec();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_braid-ferrule-host"))
         .args([
             "--service-sandbox",
@@ -379,7 +381,7 @@ fn portable_profile_only_admits_canonical_rows_and_returns_exact_new_package() {
         .unwrap();
     child.stdin.take().unwrap().write_all(&frame).unwrap();
     let reply = child.wait_with_output().unwrap();
-    assert!(reply.status.success());
+    assert!(reply.status.success(), "portable XLSX: {}", reply.status);
     let bytes = reply.stdout.strip_prefix(b"BFS1").unwrap();
     let n = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
     let metadata: serde_json::Value = serde_json::from_slice(&bytes[4..4 + n]).unwrap();

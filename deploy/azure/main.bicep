@@ -42,6 +42,9 @@ param deployApplication bool = false
 @description('Image tag of the braid and braid-edge repositories in the registry.')
 param imageTag string = ''
 
+@description('Mapping endpoint and release-job image in this registry. Set repository@sha256:<digest> for an immutable deployment.')
+param mappingEndpointImage string = 'braid-mapping-endpoint:${imageTag}'
+
 @description('Enable conditional mapping metadata edits.')
 param enableMetadataEdits bool = true
 
@@ -447,7 +450,7 @@ module mappingEndpoint 'modules/mapping-endpoint.bicep' = if (mappingEndpointsEn
     environmentName: environment.outputs.name
     identityId: identity.id
     registryServer: registry.outputs.loginServer
-    endpointImage: 'braid-mapping-endpoint:${imageTag}'
+    endpointImage: mappingEndpointImage
     braidImage: 'braid:${imageTag}'
     vaultUri: vault.outputs.uri
     organizationId: organizationId

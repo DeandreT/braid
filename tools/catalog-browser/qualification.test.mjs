@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -19,7 +20,7 @@ import {
 import { CatalogGenerations, runOnce } from "./qualification-generations.mjs";
 
 const exactOrigin = "http://127.0.0.1:45921";
-const pairPath = "/inputs/pair/pair.json";
+const pairPath = resolve("inputs", "pair", "pair.json");
 const sha = (input) => createHash("sha256").update(input).digest("hex");
 const pin = "a".repeat(64);
 const args = [
@@ -872,9 +873,9 @@ function knownFence(candidate) {
     origins: [
       {
         ...candidate.origins[0],
-        produced: 3,
-        dispatched: 2,
-        acknowledged: 1,
+        produced: knownPrefix.length + 2,
+        dispatched: knownPrefix.length + 1,
+        acknowledged: knownPrefix.length,
       },
     ],
     remaining: { ...emptyWork, producers: 1, dispatches: 1, receipts: 1 },
@@ -896,9 +897,9 @@ function withTeardownReceipts(
     settlements: [
       {
         ...proof.settlements[0],
-        produced: 4,
-        dispatched: 4,
-        acknowledged: 4,
+        produced: knownPrefix.length + receipts.length,
+        dispatched: knownPrefix.length + receipts.length,
+        acknowledged: knownPrefix.length + receipts.length,
       },
       ...proof.settlements.slice(1),
     ],
@@ -1262,9 +1263,9 @@ test("a valid prefix cannot replace the retained finalized head", async () => {
           settlements: [
             {
               ...full.settlements[0],
-              produced: 3,
-              dispatched: 3,
-              acknowledged: 3,
+              produced: knownPrefix.length + rows.length,
+              dispatched: knownPrefix.length + rows.length,
+              acknowledged: knownPrefix.length + rows.length,
             },
           ],
         };
@@ -1404,6 +1405,51 @@ test("the next context can extend the retired context's journal but cannot count
       await lane.prepareBrowserEnd();
     }
     assert.equal(closed, true);
+  }
+});
+
+test("disjoint context retirements must account for the shared prefix exactly once", async () => {
+  const first = journalRows(["context-a"]);
+  const rows = [
+    ...first,
+    ...journalRows(["context-b"], journalCheckpoint(first[0]), {
+      originId: "source-p2",
+      generationId: "p2",
+    }),
+  ];
+  for (const acknowledged of [0, 1, 2]) {
+    const { lane } = control({
+      prepare(reply) {
+        const count = reply.contextId === contextB ? acknowledged : 1;
+        return {
+          ...reply,
+          receiptCheckpoint: journalCheckpoint(rows.at(-1)),
+          origins: reply.origins.map((origin) => ({
+            ...origin,
+            produced: count,
+            dispatched: count,
+            acknowledged: count,
+          })),
+        };
+      },
+      authenticate: retainedJournal(rows),
+    });
+    await enrollPrimary(lane);
+    await lane.enrollContext(contextB);
+    await lane.enroll(otherContextPage);
+    await lane.closeContext(contextA, noOp);
+    let closes = 0;
+    const result = lane.closeContext(contextB, () => closes++);
+    if (acknowledged === 2) {
+      await assert.rejects(result, /cannot cover retired and selected/);
+      await assert.rejects(lane.prepareBrowserEnd(), /not available/);
+    } else {
+      await result;
+      if (acknowledged === 0)
+        await assert.rejects(lane.prepareBrowserEnd(), /unaccounted receipts/);
+      else await lane.prepareBrowserEnd();
+    }
+    assert.equal(closes, 1);
   }
 });
 

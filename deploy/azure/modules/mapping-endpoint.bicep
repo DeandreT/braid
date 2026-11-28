@@ -8,7 +8,7 @@ param namePrefix string
 param environmentName string
 param identityId string
 param registryServer string
-@description('Endpoint image reference in the registry, such as braid-mapping-endpoint:<tag>.')
+@description('Endpoint image reference in the registry, such as braid-mapping-endpoint@sha256:<digest>.')
 param endpointImage string
 @description('Braid image reference in the registry, for the grant job.')
 param braidImage string
