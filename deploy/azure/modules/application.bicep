@@ -8,7 +8,9 @@ param keyRingStorageName string
 param identityId string
 param identityClientId string
 param registryServer string
-param imageTag string
+param imageTag string = ''
+param serverImage string = 'braid:${imageTag}'
+param edgeImage string = 'braid-edge:${imageTag}'
 param vaultUri string
 param databaseHost string
 param postgresAdministratorLogin string
@@ -46,8 +48,7 @@ param tags object
 // The provisioning job uses the PostgreSQL client from the image whose major version the
 // migrations are qualified against.
 var postgresClientImage = 'docker.io/library/postgres@sha256:ec9f656f17c8b4dfebf49e58cf5c46d493d4846d4ea6d8b85d0637f68ee33bfc'
-var braidImage = '${registryServer}/braid:${imageTag}'
-var edgeImage = '${registryServer}/braid-edge:${imageTag}'
+var braidImage = '${registryServer}/${serverImage}'
 var applicationName = 'Braid.Session'
 var keyDirectory = '/var/lib/braid/keys/ring'
 var keyRingMountOptions = 'uid=1654,gid=1654,dir_mode=0700,file_mode=0600,nobrl,mfsymlinks,cache=strict'
@@ -315,7 +316,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         }
         {
           name: 'edge'
-          image: edgeImage
+          image: '${registryServer}/${edgeImage}'
           env: [
             { name: 'BRAID_PUBLIC_HOST', value: publicHost }
             { name: 'BRAID_EDGE_TRUSTED_PROXIES', value: trustedIngressRange }

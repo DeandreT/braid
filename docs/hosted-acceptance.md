@@ -93,7 +93,10 @@ listener, and admits only the run's two TLS keys.
     work without a new sign-in; the interrupted turn settles once with no further model
     call. Restart the worker while the service scales to one replica: every queued
     preview completes exactly once, the regression case passes again, and the completed
-    build retains the same artifact digest and byte count. The service returns to two replicas.
+     build retains the same artifact digest and byte count. The service returns to two replicas.
+11. For the mapping endpoint stage only, save and run an independent baseline for
+    the renamed field on the second revision. Verify that exact regression run,
+    approve a second build on the same environment, and retain both build IDs.
 
 The script then requires that every sign-in redeemed its code without an issuer refusal,
 that every service replica is healthy, and that the maintenance tool observes the
@@ -137,7 +140,7 @@ Prerequisites:
 
 - Docker with BuildKit (`docker buildx`), which `engines/ferrule-host` requires.
 - Bun 1.4.5, `bun install --frozen-lockfile` at the repository root, and `BRAID_CHROMIUM_EXECUTABLE` naming a Chromium build.
-- A Docker volume holding an Ollama model cache with a chat model that supports tool calls,
+- Unless using the deterministic fixture, a Docker volume holding an Ollama model cache with a chat model that supports tool calls,
   by default `braid-ollama-models` with `qwen2.5:1.5b`:
 
   ```sh
@@ -189,11 +192,11 @@ pass, the stage:
    build can share its image ID with other users of the same sources, so the stage registers a
    run-unique child image that differs only by a label. Its runtime containers inherit that
    label, and only containers carrying it are ever checked or removed.
-2. Names the build the browser run completed. The build must name the Ferrule service's
-   combined compiler identity, which must equal the identity measured from the service image.
-3. Qualifies the build with `endpoint-release qualify-build`, which replays its saved regression
-   case through the compiled runtime. It then registers a target, activates a release and grants
-   one caller with `endpoint-grants`, each as the signed-in principal.
+2. Reads the two browser builds by their exact IDs. Both must name the same environment
+   and measured compiler identity, with distinct mapping revisions and artifact digests.
+3. Qualifies each build with `endpoint-release qualify-build`, replaying its saved
+   regression evidence through the compiled runtime. It registers a target, activates
+   the first build and grants one caller with `endpoint-grants`, as the signed-in principal.
 4. Starts `endpoint` from `compose.endpoint.yml`, the selected runtime override and the
    test-only `compose.endpoint-acceptance.yml`, which gives it the issuer's network alias and the run's
    certificate authority, as `compose.acceptance.yml` does for the server. The container must be
@@ -204,10 +207,12 @@ pass, the stage:
    request, release, build, mapping revision and artifact, and both outputs must equal independently authored bytes at the
    call's own clock. A retry under the same request ID must return identical bytes, marked as
    replayed, with no new ledger audit. A second activation and then a rollback to the first
-   release must each serve the next call. The ledger must identify the completed invocation and
-   rollback source. An unqualified activation and a misconfigured, unpublished candidate must leave
-   the existing endpoint serving the rolled-back release. The first request must still replay its
-   original bytes. This checks local recovery; the candidate does not receive ingress traffic.
+   artifact must change the primary output from `orderId` to `orderNumber` and back.
+   The ledger must identify the caller, grant, qualification, build, revision, artifact,
+   runtime and exact response. An unqualified activation and a misconfigured, unpublished
+   candidate must leave the existing endpoint serving the rolled-back release. A corrected
+   replacement container must then serve a fresh call and replay the original request's
+   bytes. This checks local recovery; the failed candidate does not receive ingress traffic.
    Tokens for another audience and expired tokens are
    refused with `401`. After the grant is revoked, a new call and a replay are refused with `403`.
 6. Stops the endpoint. It must exit 0. With `docker`, no compiled-runtime container may remain;
@@ -221,3 +226,11 @@ cleanup, is printed with its state and times, and the run fails: a clean result 
 (`deploy/compose/endpoint-settlement.sh`). Only with `docker` do the endpoint and
 `endpoint-release` receive the Docker socket. The stage removes its containers and images, and
 the hosted cleanup then requires that no owned object remains.
+
+For [immutable endpoint qualification](product-qualification-handoff.md#packaged-mapping-endpoint),
+use `--manifest verified.json` for existing digest-addressable images or
+`--local-manifest NEW.json` to measure local ones. Both modes use the deterministic
+model and hosted service runtime. All five image source labels must agree; the
+harness binds running images and both Ferrule identity reports to the selected
+configs across the browser run, service recreation and endpoint replacement. The
+local manifest is published without overwriting only after outer cleanup succeeds.

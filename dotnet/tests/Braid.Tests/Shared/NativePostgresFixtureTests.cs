@@ -23,6 +23,42 @@ public sealed class NativePostgresFixtureTests(PostgresFixture fixture)
         Assert.Equal(15, connection.CommandTimeout);
         Assert.Equal(SslMode.Disable, connection.SslMode);
         Assert.Equal("127.0.0.1", connection.Host);
+        Assert.Equal("UTC", await test.ScalarAsync<string>("SHOW TimeZone"));
+    }
+
+    [NativePostgresFact]
+    public async Task Native_case_creation_has_a_separate_cancellable_budget_and_preserves_tighter_lock_limits()
+    {
+        await using var test = await fixture.CreateCaseAsync(migrate: false);
+        var settings = new NpgsqlConnectionStringBuilder(test.RuntimeConnectionString) { Pooling = false };
+        await using var connection = new NpgsqlConnection(settings.ConnectionString);
+        await connection.OpenAsync();
+        await using var ordinary = new NpgsqlCommand("SHOW lock_timeout", connection);
+        await using var setup = new NpgsqlCommand("SELECT 1", connection);
+        await using var reset = new NpgsqlCommand("SET lock_timeout = 0", connection);
+        await reset.ExecuteNonQueryAsync();
+        await PostgresFixture.ExecuteNativeCaseCreationAsync(setup);
+        Assert.Equal(90, setup.CommandTimeout);
+        Assert.Equal(15, ordinary.CommandTimeout);
+        Assert.Equal("15s", await ordinary.ExecuteScalarAsync());
+
+        await using var tighter = new NpgsqlCommand("SET lock_timeout = '500ms'", connection);
+        await tighter.ExecuteNonQueryAsync();
+        await PostgresFixture.ExecuteNativeCaseCreationAsync(setup);
+        Assert.Equal("500ms", await ordinary.ExecuteScalarAsync());
+
+        await using var owner = await test.Owner.OpenConnectionAsync();
+        await using var held = await owner.BeginTransactionAsync();
+        const string acquire = "SELECT pg_catalog.pg_advisory_xact_lock(1)";
+        await using var hold = new NpgsqlCommand(acquire, owner, held);
+        await hold.ExecuteNonQueryAsync();
+        setup.CommandText = acquire;
+        var blocked = await Assert.ThrowsAsync<PostgresException>(() => PostgresFixture.ExecuteNativeCaseCreationAsync(setup));
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
+
+        setup.CommandText = "SELECT pg_catalog.pg_sleep(60)";
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PostgresFixture.ExecuteNativeCaseCreationAsync(setup, cancel.Token));
     }
 
     [NativePostgresFact]
@@ -54,6 +90,8 @@ public sealed class NativePostgresFixtureTests(PostgresFixture fixture)
                 Assert.Equal(42, await read.ExecuteScalarAsync());
                 await using var listener = new NpgsqlCommand("SHOW listen_addresses", connection);
                 Assert.Equal("127.0.0.1", await listener.ExecuteScalarAsync());
+                await using var zone = new NpgsqlCommand("SHOW TimeZone", connection);
+                Assert.Equal("UTC", await zone.ExecuteScalarAsync());
             }
         }
         finally { await host.DisposeAsync(); }

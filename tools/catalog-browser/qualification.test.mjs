@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -14,10 +16,13 @@ import {
   main,
   pairFrom,
   requestFrom,
+  requireNativeCutoff,
   sandboxLaunchOptions,
   snapshotMount,
+  verifyReleasedOwner,
 } from "./qualify-native-csp.mjs";
 import { CatalogGenerations, runOnce } from "./qualification-generations.mjs";
+import { assertDiagnosticRefusal } from "./packaged-runner.mjs";
 
 const exactOrigin = "http://127.0.0.1:45921";
 const pairPath = resolve("inputs", "pair", "pair.json");
@@ -50,35 +55,172 @@ test("explicit command stays off by default, rejects overrides and does not star
   });
   assert.equal(proc.status, 1);
   assert.match(proc.stderr, /explicit --qualify required/);
-  let reads = 0;
-  const inspect = () => {
-    reads++;
-  };
-  assert.throws(() => main([], inspect), /disabled/);
-  assert.throws(() => main([...args, "--retries", "1"], inspect), /unexpected/);
+  assert.throws(() => main([]), /disabled/);
+  assert.throws(() => main([...args, "--retries", "1"]), /unexpected/);
+  assert.throws(() => main([...args, "--adapter", "/adapter"]), /unexpected/);
+  assert.throws(() => main([...args, "--driver", "/stock"]), /unexpected/);
+  assert.throws(() => main([...args, "--origin", exactOrigin]), /duplicate/);
   assert.throws(
-    () => main([...args, "--adapter", "/adapter"], inspect),
-    /unexpected/,
-  );
-  assert.throws(
-    () => main([...args, "--driver", "/stock"], inspect),
-    /unexpected/,
-  );
-  assert.throws(
-    () => main([...args, "--origin", exactOrigin], inspect),
-    /duplicate/,
-  );
-  assert.equal(reads, 0);
-  assert.throws(
-    () => main(args, inspect),
+    requireNativeCutoff,
     /native generation and browser-wide cutoff adapter is unavailable/,
   );
-  assert.equal(reads, 1);
   assert.deepEqual(requestFrom(args), {
     record: pairPath,
     pin,
     origin: exactOrigin,
   });
+});
+
+test("the refusal diagnostic needs its own explicit command, immutable pair, origin and released owner pin", () => {
+  const diagnostic = ["--diagnose-owners", ...args.slice(1)];
+  assert.throws(
+    () => requestFrom(diagnostic),
+    /requires the SHA-256 of the released catalog owner/,
+  );
+  assert.throws(
+    () => requestFrom([...args, "--owner-release-sha256", pin]),
+    /unexpected/,
+  );
+  assert.throws(
+    () => requestFrom([...diagnostic, "--owner-release-sha256", "1"]),
+    /requires the SHA-256/,
+  );
+  const input = [...diagnostic, "--owner-release-sha256", pin];
+  assert.deepEqual(requestFrom(input), {
+    record: pairPath,
+    pin,
+    origin: exactOrigin,
+    ownerReleaseSha256: pin,
+  });
+  for (const key of [
+    "--driver",
+    "--adapter",
+    "--collect",
+    "--retries",
+    "--operator",
+  ]) {
+    assert.throws(() => requestFrom([...input, key, "1"]), /unexpected/);
+  }
+  assert.throws(requireNativeCutoff, /unsupported/);
+});
+
+test(
+  "the packaged Playwright worker and independent child cleanup controls pass",
+  { timeout: 125_000 },
+  () => {
+    const app = fileURLToPath(new URL("../../apps/web/", import.meta.url));
+    const cli = createRequire(join(app, "package.json")).resolve(
+      "@playwright/test/cli",
+    );
+    const output = mkdtempSync(
+      join(realpathSync(tmpdir()), "catalog-worker-control-"),
+    );
+    try {
+      const result = spawnSync(
+        process.versions.bun ? process.execPath : "bun",
+        [
+          cli,
+          "test",
+          "--config",
+          "../../tools/catalog-browser/fixtures/playwright.config.ts",
+          "--reporter=json",
+          "--output",
+          output,
+        ],
+        { cwd: app, encoding: "utf8", timeout: 115_000 },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const { stats } = JSON.parse(result.stdout);
+      assert.ok(
+        stats.expected === 8 &&
+          !stats.skipped &&
+          !stats.unexpected &&
+          !stats.flaky,
+        "all packaged worker controls must actually run once",
+      );
+    } finally {
+      rmSync(output, { recursive: true, force: true });
+    }
+  },
+);
+
+test("the diagnostic release pin binds the existing config, exact operator and all release decisions", () => {
+  const config = Buffer.from("private config control");
+  const operator = readFileSync(new URL("./operator.mjs", import.meta.url));
+  const accepted = {
+    schemaVersion: "braid.catalog-browser-release.v1",
+    released: true,
+    configurationSha256: sha(config),
+    operatorSha256: sha(operator),
+    sourceAndPublicationsAccepted: true,
+    outerObserversAccepted: true,
+  };
+  const bytes = Buffer.from(JSON.stringify(accepted));
+  verifyReleasedOwner(bytes, sha(bytes), config, operator);
+  assert.throws(
+    () => verifyReleasedOwner(bytes, pin, config, operator),
+    /pin differs/,
+  );
+  for (const [cfg, op] of [
+    [operator, operator],
+    [config, config],
+  ])
+    assert.throws(
+      () => verifyReleasedOwner(bytes, sha(bytes), cfg, op),
+      /differs/,
+    );
+  for (const key of [
+    "released",
+    "sourceAndPublicationsAccepted",
+    "outerObserversAccepted",
+  ]) {
+    const held = Buffer.from(JSON.stringify({ ...accepted, [key]: false }));
+    assert.throws(
+      () => verifyReleasedOwner(held, sha(held), config, operator),
+      /held/,
+    );
+  }
+  assert.throws(requireNativeCutoff, /unsupported/);
+});
+
+test("diagnostic head checks require the same two contexts, actual refused frame and no clean browser ticket", () => {
+  const frame = "A".repeat(32),
+    reason = "promise-job-ownership-unavailable";
+  const rows = [
+    "enroll:2:complete-cutoff",
+    "prepare-context:2",
+    "context-gone:2",
+    "verify-context:2",
+    "enroll:3:complete-cutoff",
+    `birth:3:frame:${frame}:-`,
+    `script-enrollment-refused:${frame}:${reason}`,
+    `refuse:${reason}`,
+    `host-gone:${frame}`,
+    "context-gone:3",
+  ];
+  const journal = rows.map((row, i) => `${i + 1}:${row}\n`).join("");
+  const check = (text, prefix = text) =>
+    assertDiagnosticRefusal(
+      { journal: text, reason, contextReady: false },
+      2,
+      3,
+      frame,
+      prefix,
+    );
+  check(journal);
+  for (const [from, to] of [
+    ["enroll:3:complete-cutoff", "enroll:3:native-csp-observations"],
+    ["verify-context:2", "verify-context:3"],
+    ["context-gone:3", "context-gone:4"],
+    ["host-gone:" + frame, "host-gone:" + "B".repeat(32)],
+    ["birth:3:", "birth:2:"],
+    ["refuse:" + reason, "refuse:other"],
+  ])
+    assert.throws(() => check(journal.replace(from, to)));
+  assert.throws(() => check(journal.slice(0, -1), journal));
+  assert.throws(() => check(journal + "11:prepare-browser\n"));
+  assert.throws(requireNativeCutoff, /unsupported/);
 });
 
 test("reachable offline loopback and canonical product origin are mandatory", () => {

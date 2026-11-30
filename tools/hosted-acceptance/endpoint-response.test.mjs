@@ -10,6 +10,7 @@ const expected = {
   revisionId: "revision",
   artifactDigest: "artifact",
   replayed: "false",
+  orderField: "orderId",
 };
 const headers =
   "Braid-Invocation-Replayed: false\r\nBraid-Request-Id: request\r\n";
@@ -97,5 +98,37 @@ test("completed calls bind both headers, all provenance and the mapped bytes", (
         expected,
       ),
     /shipment/,
+  );
+});
+
+test("the changed build and the rollback must serve their own output bytes", () => {
+  const changed = {
+    ...response,
+    outputs: [
+      output(null, shipment.replace('"orderId"', '"orderNumber"')),
+      response.outputs[1],
+    ],
+  };
+  const second = { ...expected, orderField: "orderNumber" };
+  checkCompleted(changed, headers, second);
+  assert.throws(() => checkCompleted(response, headers, second), /shipment/);
+  assert.throws(() => checkCompleted(changed, headers, expected), /shipment/);
+});
+
+test("mapped clock digits cannot come from a different instant in the same second", () => {
+  const currentDateTime = "2026-01-01T12:34:56.1234567Z";
+  const withClock = (value) => ({
+    ...response,
+    currentDateTime,
+    outputs: [
+      output(null, shipment.replace(clock, value)),
+      response.outputs[1],
+    ],
+  });
+  checkCompleted(withClock("2026-01-01T12:34:56.123Z"), headers, expected);
+  assert.throws(
+    () =>
+      checkCompleted(withClock("2026-01-01T12:34:56.124Z"), headers, expected),
+    /clock/,
   );
 });

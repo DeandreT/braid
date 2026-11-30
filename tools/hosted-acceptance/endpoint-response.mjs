@@ -43,13 +43,24 @@ export function checkCompleted(response, headers, expected) {
     return bytes.toString("utf8");
   }
   const shipment = output(null);
+  const clock = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/;
   const generatedAt = /"generatedAt": "([^"]+)"/.exec(shipment)?.[1];
+  const mapped = clock.exec(generatedAt);
+  const invoked = clock.exec(response.currentDateTime);
+  // The mapping may emit fewer fractional digits. Every digit it does emit
+  // must come from this invocation's clock, independent of the output body.
   check(
-    generatedAt &&
-      generatedAt.slice(0, 19) === response.currentDateTime?.slice(0, 19),
+    mapped &&
+      invoked &&
+      mapped[1] === invoked[1] &&
+      (invoked[2] ?? "").padEnd(9, "0").startsWith(mapped[2] ?? ""),
     "clock",
   );
-  const expectedShipment = `{\n  "orderId": "SO-1",\n  "region": "west",\n  "generatedAt": "${generatedAt}",\n  "currency": "EUR",\n  "express": true,\n  "items": [\n    {\n      "sku": "A",\n      "quantity": 2\n    },\n    {\n      "sku": "B",\n      "quantity": 9007199254740993\n    }\n  ]\n}\n`;
+  check(
+    ["orderId", "orderNumber"].includes(expected.orderField),
+    "order field",
+  );
+  const expectedShipment = `{\n  "${expected.orderField}": "SO-1",\n  "region": "west",\n  "generatedAt": "${generatedAt}",\n  "currency": "EUR",\n  "express": true,\n  "items": [\n    {\n      "sku": "A",\n      "quantity": 2\n    },\n    {\n      "sku": "B",\n      "quantity": 9007199254740993\n    }\n  ]\n}\n`;
   check(shipment === expectedShipment, "shipment");
   check(
     output("summary") === `{\n  "lineCount": 2,\n  "region": "west"\n}\n`,
@@ -67,12 +78,21 @@ if (import.meta.main) {
     revisionId,
     artifactDigest,
     replayed,
+    orderField,
   ] = process.argv.slice(2);
   try {
     checkCompleted(
       JSON.parse(readFileSync(body, "utf8")),
       readFileSync(headers, "utf8"),
-      { requestId, releaseId, buildId, revisionId, artifactDigest, replayed },
+      {
+        requestId,
+        releaseId,
+        buildId,
+        revisionId,
+        artifactDigest,
+        replayed,
+        orderField,
+      },
     );
   } catch {
     // A JSON parser diagnostic can contain part of the response.

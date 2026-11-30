@@ -5,117 +5,188 @@ and [native browser CSP delivery](https://github.com/DeandreT/braid/issues/5).
 Keep the source checks, emulator receipt, packaged endpoint result and native browser
 observations separate. The commands below start at the repository root.
 
-## Azure resource contracts
+## Inputs and offline checks
 
-Python 3.11+ and Bicep CLI 0.49.2 can check the projection offline:
+Use Python 3.11+ and Bicep CLI 0.49.2 (`BICEP_CLI` can name the executable):
 
 ```sh
-python3 -B deploy/azure/floci/test_projection.py
+python3 -B -m unittest discover -s deploy/azure/floci -p 'test_*.py'
+python3 -B deploy/compose/test_endpoint_images.py
 ```
 
-This uses the public example manifest and renders the registry, vault, object storage and
-mapping endpoint modules. It checks the eight resources selected for Floci, including the
-three scoped role assignments, and refuses a wrong principal. It does not run Floci.
-`BICEP_CLI` can name the Bicep executable if it isn't on `PATH`.
+These controls render production `main.bicep` and use synthetic provider, Docker and
+cgroup values. The [example manifest](../deploy/release/release-manifest.example.json)
+is a schema fixture. Neither it nor a passing source check is a measurement.
 
-For the emulator run, use a **measured** [release manifest](../deploy/release/README.md)
-with all five immutable image references and both Ferrule identity reports. The example
-is only a schema fixture. Set `MANIFEST` to the verified manifest's absolute path and
-`EVIDENCE` to a new private directory outside the repository on admitted storage. Use an
-approved local Linux/amd64 Docker daemon, Compose, Bash, curl and jq; leave the Azure CLI
-signed out. No Azure credentials, registry account or Docker socket go into Floci. Port
-14577 must be free. Run:
+## Packaged mapping endpoint
+
+Use a local Linux/amd64 Docker/BuildKit runner and storage available for the run.
+Follow the [hosted acceptance prerequisites](hosted-acceptance.md#running-it),
+including the pinned Bun and `BRAID_CHROMIUM_EXECUTABLE`. Both manifest modes select
+the service runtime and deterministic model fixture. No model cache is needed.
+Start with a new private evidence directory and retain the exact harness source if
+the checkout differs from the recorded commit:
 
 ```bash
 set -euo pipefail
 umask 077
 mkdir -m 700 "${EVIDENCE:?new evidence directory}"
-python3 -B deploy/release/manifest.py validate "${MANIFEST:?verified release manifest}"
 git rev-parse HEAD >"$EVIDENCE/harness-commit.txt"
-(
-  project="braid-floci-$(openssl rand -hex 12)"
-  compose=(docker compose -p "$project" -f deploy/azure/floci/compose.yml)
-  trap 'status=$?; "${compose[@]}" down --volumes || status=1; exit "$status"' EXIT
-  "${compose[@]}" up --detach
-  curl --noproxy '*' --retry 30 --retry-connrefused --retry-delay 1 --fail --silent --show-error \
-    http://127.0.0.1:14577/ready >/dev/null
-  python3 -B deploy/azure/floci/qualify.py \
-    --subscription 00000000-0000-4000-8000-000000000123 \
-    --manifest "$MANIFEST" --receipt "$EVIDENCE/floci.json"
-)
-jq -e '.result == "passed" and .readbacks[0] == .readbacks[1] and .blob.deleted and .teardown' "$EVIDENCE/floci.json"
+bun install --frozen-lockfile
 ```
 
-The harness uses Bicep snapshots to submit supported resources to their provider APIs;
-it does not deploy all of `main.bicep`. The resource group is new and run-owned.
-`readbacks` include the app revision ID, source-commit tag, target settings, image digest,
-compiler identity and role scopes. The two applications must converge, an invalid scale
-setting must leave the old revision in place, and a synthetic Blob must round-trip and
-be deleted. The receipt lists omitted resources and unsupported behaviors. A source tag
-and ready revision in a mocked Container App are configuration evidence only.
+Choose one input path:
 
-## Packaged mapping endpoint
+* **Measure local images.** The harness builds missing product images from an archive
+  of the current commit. Prebuilt images can be supplied using the documented image
+  variables. Each image must identify its source commit and have an OCI manifest or
+  index digest: a Docker descriptor, BuildKit export metadata bound to its config ID,
+  or an unambiguous `RepoDigest`. Local tags are resolved once before the stack starts.
+  When building the Ferrule service from a local native image, use the BuildKit
+  builder attached to that Docker image store, or supply the prebuilt service image.
 
-Use the same measured manifest and evidence directory on the admitted Linux Docker host.
-Follow the [hosted acceptance prerequisites](hosted-acceptance.md#mapping-endpoint-stage)
-and set `BRAID_CHROMIUM_EXECUTABLE` to the admitted Chromium binary. Use the pinned Bun
-version in `.bun-version`. These commands select the deterministic model fixture and
-load the exact digest-pinned runtime images before starting the service stage:
+  ```bash
+  MANIFEST="$EVIDENCE/local.json"
+  deploy/compose/endpoint-acceptance-test.sh --local-manifest "$MANIFEST" \
+    >"$EVIDENCE/packaged-endpoint.log" 2>&1
+  ```
+
+  The final manifest appears only after the endpoint stage and outer cleanup succeed.
+  An existing destination is never replaced. Its `qualification.invalid` references
+  carry measured OCI digests into Bicep; they are not registry pull addresses.
+
+* **Use existing immutable images.** Set `MANIFEST` to a verified manifest with
+  all five digest-addressable references and Ferrule measurements. Make the images
+  available to Docker under those references. This can use existing local inputs;
+  a publication, image push or signature is not needed for #1.
+
+  ```bash
+  deploy/compose/endpoint-acceptance-test.sh --manifest "${MANIFEST:?verified manifest}" \
+    >"$EVIDENCE/packaged-endpoint.log" 2>&1
+  ```
+
+In both cases the run checks the revision label on every product image, measures
+Ferrule's `identity` and `runtime-identity` from the same config, and checks the
+running image IDs before and after the browser flow, at endpoint startup and after
+replacement. Keep the log as well as the manifest. Require exit zero including cleanup.
+The log binds authorized responses to caller, grant, request, release, build, revision,
+artifact, runtime and output bytes. The second qualified revision serves `orderNumber`;
+rollback restores the first artifact and `orderId`. The stage checks same-ID replay,
+wrong-audience and expired tokens, revocation, failed candidate startup and a fresh
+invocation on the corrected replacement. These are packaged observations only when run.
+
+## Azure resource contracts
+
+Use the same `MANIFEST` and `EVIDENCE`. Floci-AZ 0.17.0 is pinned by OCI index
+digest and Compose selects `linux/amd64`. Its ACR, PostgreSQL and Container Apps
+providers are mocked. The only listener on the host is `127.0.0.1:14577`;
+leave that port free. The harness uses no Azure CLI session or Azure credentials.
 
 ```bash
 set -euo pipefail
 umask 077
-python3 -B deploy/release/manifest.py validate "${MANIFEST:?verified release manifest}"
-for role in server edge worker mappingEndpoint ferruleService; do
-  image=$(jq -er --arg role "$role" '.images[$role]' "$MANIFEST")
-  docker pull --platform linux/amd64 "$image"
-done
-export BRAID_IMAGE=$(jq -er .images.server "$MANIFEST")
-export BRAID_EDGE_IMAGE=$(jq -er .images.edge "$MANIFEST")
-export BRAID_WORKER_IMAGE=$(jq -er .images.worker "$MANIFEST")
-export BRAID_ENDPOINT_IMAGE=$(jq -er .images.mappingEndpoint "$MANIFEST")
-export BRAID_FERRULE_SERVICE_IMAGE=$(jq -er .images.ferruleService "$MANIFEST")
-for report in identity runtime-identity; do
-  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --tmpfs /tmp:size=256m,mode=1777 --memory 3g --pids-limit 256 \
-    "$BRAID_FERRULE_SERVICE_IMAGE" "$report" >"${EVIDENCE:?}/$report.json"
-done
-jq -e --slurpfile c "$EVIDENCE/identity.json" --slurpfile r "$EVIDENCE/runtime-identity.json" \
-  '.ferrule as $f | $c[0].native == $f.native and $r[0].native == $f.native and
-   $c[0].toolchain == $f.toolchain and $c[0].build == $f.build and $r[0].runtime == $f.runtime' "$MANIFEST"
-bun install --frozen-lockfile
-BRAID_ACCEPTANCE_MODEL_FIXTURE=true BRAID_ENDPOINT_ACCEPTANCE_RUNTIME=service \
-  BRAID_ACCEPTANCE_BROWSER_WRAPPER="xvfb-run -a" deploy/compose/endpoint-acceptance-test.sh \
-  >"$EVIDENCE/packaged-endpoint.log" 2>&1
+python3 -B deploy/release/manifest.py validate "${MANIFEST:?measured image inputs}"
+(
+  project="braid-floci-$(openssl rand -hex 12)"
+  compose=(docker compose -p "$project" -f deploy/azure/floci/compose.yml)
+  if [[ -n ${FLOCI_COMPOSE_OVERRIDE:-} ]]; then compose+=(-f "$FLOCI_COMPOSE_OVERRIDE"); fi
+  cleanup() {
+    status=$?
+    "${compose[@]}" down --volumes || status=1
+    filter="label=com.docker.compose.project=$project"
+    for kind in container volume network; do
+      args=()
+      if [[ $kind == container ]]; then args+=(--all); fi
+      ids=$(docker "$kind" ls -q "${args[@]}" --filter "$filter") || status=1
+      [[ -z $ids ]] || status=1
+    done
+    exit "$status"
+  }
+  trap cleanup EXIT
+  "${compose[@]}" up --detach
+  floci=$("${compose[@]}" ps --quiet floci)
+  "${compose[@]}" config --format json |
+    python3 -B deploy/azure/floci/runtime_facts.py --container "$floci" >"$EVIDENCE/floci-runtime.json"
+  curl --noproxy '*' --retry 30 --retry-connrefused --retry-delay 1 --fail --silent --show-error \
+    http://127.0.0.1:14577/_floci/health >/dev/null
+  python3 -B deploy/azure/floci/qualify.py \
+    --subscription 00000000-0000-4000-8000-000000000123 \
+    --manifest "$MANIFEST" --receipt "$EVIDENCE/floci.json"
+)
+jq -e '.result == "passed" and (.readbacks | length) == 2 and
+  .readbacks[0] == .readbacks[1] and .blob.deleted and .recovery and .teardown' "$EVIDENCE/floci.json"
 ```
 
-Require exit zero including teardown. The stage checks the qualified build, revision and
-artifact against completed responses and stored audit provenance. It covers authorized
-invocation, retry, activation refusal, failed candidate startup, rollback, and expired,
-wrong-audience and revoked callers. Keep the packaged run log with the manifest; a
-Floci-only pass does not satisfy these checks. Neither run establishes live Entra identity,
-effective Azure RBAC, private network routing or Container Apps traffic failover.
+`floci-runtime.json` records the running image's config and platform, Docker's CPU
+and memory settings, and the CPU quota/period and memory ceiling read from PID 1's
+Linux cgroup. The public Compose file specifies no hard CPU or memory limit. If a
+runner applies limits through a private Compose override, use the same override for
+startup and readback. A `null` ceiling means no cap at that cgroup; an absent controller
+means unavailable. Parent cgroups can be tighter. These facts describe the runner,
+not a hardware requirement or a throughput measurement.
+
+The provider receipt records two readbacks of 32 resources in the explicitly selected
+synthetic subscription. Bicep renders the production topology, then binds provider
+values from the run-owned group: the VNet and its subnets, four private DNS zones and
+links, three private endpoints and their zone groups, the managed environment, two
+identities, two storage accounts and a Blob container, registry, vault, mocked database,
+four scoped role assignments and four apps with five product images. It checks revision
+IDs, target settings, source and compiler provenance; an invalid scale setting must be
+refused without changing the revision. A synthetic Blob must round-trip and be deleted.
+Require both provider teardown and successful Compose cleanup.
+
+`excludedResources` names the resources omitted from direct provider submission,
+including jobs, logging, secret provisioning and file mounts. The PostgreSQL provider
+can return `publicNetworkAccess: Enabled` for a requested private network: both values
+are recorded. Neither a stored role nor a ready mocked revision proves live Entra
+identity, effective Azure RBAC, private routing, image execution or Container Apps
+runtime behavior.
 
 ## Browser CSP and Linux XLSX
 
 ```sh
 bun run check:catalog-native-csp
-node --test tools/browser-fixture/native-csp/receipt-probe.test.mjs
+node --test --test-concurrency=1 tools/browser-fixture/native-csp/*.test.mjs tools/catalog-browser/qualification.test.mjs tools/catalog-browser/browser-retirement-contract.test.mjs
 ```
 
-These source controls do **not** enable collection. [Build the pinned browser and driver
-and run their bounded controls](../tools/browser-fixture/native-csp/README.md) on the
-approved volume under its storage monitor. The [catalog retirement contract](../tools/catalog-browser/README.md)
-still needs authenticated producer inventory, dispatch and receipt through normal
-disposal, and the final retained head from the original browser after ordinary close.
-An empty journal, a timeout, or a missing producer cannot establish a clean browser.
+**Native CSP collection remains disabled.** The [experimental producer journal](../tools/browser-fixture/native-csp/producer-journal.md)
+refuses complete script coverage at the first frame or dedicated-worker registration.
+The pinned V8 hooks can miss a reaction attached to a pending promise. An explicitly
+bounded context can still check original CSP events, worker messages and browser
+reports in one authenticated journal, but it cannot arm the terminal signer. Only a
+strictly enrolled context that never created a producer can exercise the broad
+fixture's clean shutdown control. Bounded worker retirement also requires the
+same native V8 context token at creation and after detachment on the original
+worker's pipe.
 
-On a qualified Linux worker, reproduce the CI test entry point for the XLSX test target:
+The native journal now follows a bounded, unbuffered `Response.body.getReader()`
+through its original body, reader, individual reads, loader disposal and matching
+network terminals. The peer can finish while the original is pending; abandonment,
+replacement with an outstanding read, and clone/tee must refuse. Local controls
+ran the applied callback code with doubles and exercised the real loopback HTTP
+fixture separately. The commands above passed 54/54 (Bun) and 83/83 (Node).
+The rebuilt driver also passed all eight packaged worker controls.
+
+Use the [paired commands](../tools/browser-fixture/native-csp/producer-journal.md#paired-guest-cases)
+for actual reader receipts, worker teardown, last-target disposal and original
+browser shutdown. The [packaged owner diagnostic](../tools/catalog-browser/README.md#run-the-paired-owner-diagnostic-in-the-admitted-guest)
+uses the admitted runner instance and original root through two ordinary context
+closes. It requires an authenticated refusal and independent released-product
+cleanup; its outer command still exits 1. Neither Chromium nor this released
+stack ran locally. The Linux pair can verify these behaviors. Removing the
+script denial also needs a supported V8 witness that identifies each pending
+reaction at attachment and distinguishes a matching normal return from an
+interrupted job. No such complete witness is established at the pin.
+
+On a qualified Linux x86_64 worker, run both Ferrule host test targets. The XLSX
+tests and the sandbox regression share the child-launch test helper:
 
 ```sh
-cargo +1.98.1 test --manifest-path engines/ferrule-host/Cargo.toml --locked --test xlsx_documents
+cargo +1.98.1 test --manifest-path engines/ferrule-host/Cargo.toml --locked --no-fail-fast --test xlsx_documents --test sandbox_qualification
 ```
 
-That test needs the actual Linux sandboxed child. A passing formatter or Windows source
-check is not equivalent. Follow with the [normal CI qualification](../.github/workflows/ci.yml)
+Require the `xlsx_documents` result with all eight tests passed, the
+`sandbox qualification: all scenarios passed` line, and exit zero. Use both
+`--test` selectors: a positional name filters individual tests and can leave the
+XLSX target with zero tests run. Follow with the [normal CI qualification](../.github/workflows/ci.yml)
 on the candidate revision.

@@ -1,0 +1,391 @@
+diff --git a/third_party/blink/renderer/core/messaging/blink_transferable_message.h b/third_party/blink/renderer/core/messaging/blink_transferable_message.h
+index 497daf1..3f1e32f 100644
+--- a/third_party/blink/renderer/core/messaging/blink_transferable_message.h
++++ b/third_party/blink/renderer/core/messaging/blink_transferable_message.h
+@@ -17,6 +17,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/serialization/serialized_script_value.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/messaging/blink_cloneable_message.h"
++#include "third_party/blink/renderer/core/workers/braid_worker_message.h"
+ #include "third_party/blink/renderer/platform/weborigin/security_origin.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier.h"
+ 
+@@ -42,6 +43,9 @@ struct CORE_EXPORT BlinkTransferableMessage : BlinkCloneableMessage {
+       mojom::blink::DelegatedCapability::kNone;
+ 
+   std::optional<scheduler::TaskAttributionId> task_state_id;
++
++  // Renderer-internal only. Not part of the structured clone or Mojo traits.
++  std::optional<BraidWorkerMessage> braid_worker_message;
+ };
+ 
+ CORE_EXPORT scoped_refptr<blink::StaticBitmapImage> ToStaticBitmapImage(
+diff --git a/third_party/blink/renderer/core/workers/braid_worker_message.cc b/third_party/blink/renderer/core/workers/braid_worker_message.cc
+new file mode 100644
+index 0000000..d207568
+--- /dev/null
++++ b/third_party/blink/renderer/core/workers/braid_worker_message.cc
+@@ -0,0 +1,117 @@
++#include "third_party/blink/renderer/core/workers/braid_worker_message.h"
++
++#include "third_party/blink/renderer/bindings/core/v8/v8_post_message_options.h"
++#include "third_party/blink/renderer/core/dom/events/event_target.h"
++#include "third_party/blink/renderer/core/event_type_names.h"
++#include "third_party/blink/renderer/core/events/message_event.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/renderer/core/frame/csp/phase_probe.h"
++#include "third_party/blink/renderer/core/workers/dedicated_worker.h"
++#include "third_party/blink/renderer/core/workers/worker_global_scope.h"
++#include "third_party/blink/renderer/core/workers/worker_thread.h"
++#include "third_party/blink/renderer/platform/wtf/casting.h"
++
++namespace blink {
++namespace {
++
++bool LiveReceiver(ExecutionContext* context) {
++  if (!context || context->IsContextDestroyed())
++    return false;
++  auto* worker = DynamicTo<WorkerGlobalScope>(context);
++  // self.close() lets the current task finish; external termination can
++  // interrupt it before or during listener invocation.
++  return !worker || (worker->GetThread() &&
++                     !worker->GetThread()->IsRequestedToTerminate());
++}
++
++void DispatchWorkerMessage(const std::optional<BraidWorkerMessage>& message,
++                           const std::shared_ptr<BraidProducerStream>& original,
++                           const WorkerToken& worker,
++                           BraidWorkerMessage::Target target,
++                           EventTarget& receiver,
++                           MessageEvent& event) {
++  if (message && !message->id) {
++    // The sender vetoed before publishing. Preserve ordinary dispatch without
++    // racing that veto with another reason on the independent receiver pipe.
++    receiver.DispatchEvent(event);
++    return;
++  }
++  ExecutionContext* const context = receiver.GetExecutionContext();
++  const auto current = BraidProducerStream::From(context);
++  if (!original || current != original || !message ||
++      message->target != target || worker != message->worker ||
++      event.type() != event_type_names::kMessage || !LiveReceiver(context)) {
++    if (const auto& observer = original ? original : current)
++      observer->Refuse("untracked-worker-message-dispatch");
++    receiver.DispatchEvent(event);  // Includes the original messageerror path.
++    return;
++  }
++
++  // The at-target probe compares the exact native event and receiver.
++  // Nested events cannot finish this call, even on the same Worker object.
++  CspFixtureAttempt attempt(event, receiver, {});
++  const auto result = receiver.DispatchEvent(event);
++  if (!attempt.observed_once() || !event.isTrusted() ||
++      result == DispatchEventResult::kCanceledBeforeDispatch ||
++      receiver.GetExecutionContext() != context || !LiveReceiver(context) ||
++      BraidProducerStream::From(context) != original) {
++    original->Refuse("untracked-worker-message-dispatch");
++    return;
++  }
++  original->MessageReturned(String::FromUtf8(message->id->ToString()));
++}
++
++}  // namespace
++
++std::optional<BraidWorkerMessage> BraidWorkerMessage::WillPost(
++    const std::shared_ptr<BraidProducerStream>& original,
++    ExecutionContext* caller,
++    const PostMessageOptions& options,
++    const DedicatedWorkerToken& worker,
++    Target target) {
++  const auto current = BraidProducerStream::From(caller);
++  const auto& observer = original ? original : current;
++  if (!observer)
++    return std::nullopt;
++  BraidWorkerMessage message{std::nullopt, worker, target};
++  if (!original || !caller || current != original ||
++      caller->IsContextDestroyed()) {
++    observer->Refuse("untracked-worker-message-sender");
++    return message;
++  }
++  // This is the exact input accepted by SerializeMessageByMove, including
++  // module-defined transferables and streams which need not be in event.ports.
++  if (options.hasTransfer() && !options.transfer().empty()) {
++    original->Refuse("untracked-worker-message-transfer");
++    return message;
++  }
++  message.id = base::UnguessableToken::Create();
++  original->MessageSent(String::FromUtf8(message.id->ToString()),
++                        target == Target::kCreatorObject
++                            ? String("owner")
++                            : String::FromUtf8(worker.ToString()));
++  return message;
++}
++
++void BraidWorkerMessage::Dispatch(
++    const std::optional<BraidWorkerMessage>& message,
++    WorkerGlobalScope& receiver,
++    MessageEvent& event) {
++  DispatchWorkerMessage(message, BraidProducerStream::From(&receiver),
++                        receiver.GetWorkerToken(), Target::kWorkerGlobal,
++                        receiver, event);
++}
++
++void BraidWorkerMessage::Dispatch(
++    const std::optional<BraidWorkerMessage>& message,
++    DedicatedWorker& receiver,
++    MessageEvent& event) {
++  // Sibling Worker objects can share a creator stream. Check the actual
++  // object's worker token as well as that creator's original stream.
++  DispatchWorkerMessage(message, receiver.BraidCreatorStream(),
++                        receiver.GetToken(), Target::kCreatorObject, receiver,
++                        event);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/workers/braid_worker_message.h b/third_party/blink/renderer/core/workers/braid_worker_message.h
+new file mode 100644
+index 0000000..8248a29
+--- /dev/null
++++ b/third_party/blink/renderer/core/workers/braid_worker_message.h
+@@ -0,0 +1,45 @@
++// Native correlation for one ordinary dedicated-worker postMessage.
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_BRAID_WORKER_MESSAGE_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_BRAID_WORKER_MESSAGE_H_
++
++#include <memory>
++#include <optional>
++
++#include "base/unguessable_token.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
++
++namespace blink {
++
++class BraidProducerStream;
++class DedicatedWorker;
++class ExecutionContext;
++class MessageEvent;
++class PostMessageOptions;
++class WorkerGlobalScope;
++
++// Only these values cross threads, on the existing BlinkTransferableMessage.
++// The producer pipe and Blink event/target stay on their owning thread.
++struct BraidWorkerMessage {
++  enum class Target { kWorkerGlobal, kCreatorObject };
++  // An envelope without an ID records that its sender already refused.
++  std::optional<base::UnguessableToken> id;
++  DedicatedWorkerToken worker;
++  Target target;
++
++  static std::optional<BraidWorkerMessage> WillPost(
++      const std::shared_ptr<BraidProducerStream>& original,
++      ExecutionContext* caller,
++      const PostMessageOptions& options,
++      const DedicatedWorkerToken& worker,
++      Target target);
++  static void Dispatch(const std::optional<BraidWorkerMessage>& message,
++                       WorkerGlobalScope& receiver,
++                       MessageEvent& event);
++  static void Dispatch(const std::optional<BraidWorkerMessage>& message,
++                       DedicatedWorker& receiver,
++                       MessageEvent& event);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_BRAID_WORKER_MESSAGE_H_
+diff --git a/third_party/blink/renderer/core/workers/build.gni b/third_party/blink/renderer/core/workers/build.gni
+index 1999dcb..fcbea01 100644
+--- a/third_party/blink/renderer/core/workers/build.gni
++++ b/third_party/blink/renderer/core/workers/build.gni
+@@ -7,6 +7,8 @@ import("//third_party/blink/renderer/core/core.gni")
+ blink_core_sources_workers = [
+   "abstract_worker.cc",
+   "abstract_worker.h",
++  "braid_worker_message.cc",
++  "braid_worker_message.h",
+   "csp_fixture_worker_lifecycle.h",
+   "csp_fixture_workers.cc",
+   "csp_fixture_workers.h",
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+index ff4bcc1..56dcd81 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -46,6 +46,7 @@
+ #include "third_party/blink/renderer/core/loader/frame_loader.h"
+ #include "third_party/blink/renderer/core/loader/resource_initiator_helper.h"
+ #include "third_party/blink/renderer/core/loader/worker_fetch_context.h"
++#include "third_party/blink/renderer/core/messaging/blink_transferable_message.h"
+ #include "third_party/blink/renderer/core/origin_trials/origin_trial_context.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+@@ -140,6 +141,7 @@ DedicatedWorker::DedicatedWorker(
+         context_proxy_factory)
+     : AbstractWorker(context),
+       ActiveScriptWrappable<DedicatedWorker>({}),
++      braid_creator_stream_(BraidProducerStream::From(context)),
+       script_request_url_(script_request_url),
+       options_(options),
+       context_proxy_(context_proxy_factory(this)),
+@@ -186,6 +188,7 @@ void DedicatedWorker::postMessage(ScriptState* script_state,
+     return;
+   }
+ 
++  const auto braid_creator = BraidCreatorStream();  // Before user clone getters.
+   BlinkTransferableMessage transferable_message;
+   Transferables transferables;
+   scoped_refptr<SerializedScriptValue> serialized_message =
+@@ -201,9 +204,9 @@ void DedicatedWorker::postMessage(ScriptState* script_state,
+       GetExecutionContext()->GetSecurityOrigin()->IsolatedCopy();
+ 
+   // Disentangle the port in preparation for sending it to the remote context.
++  ExecutionContext* const caller = ExecutionContext::From(script_state);
+   transferable_message.ports = MessagePort::DisentanglePorts(
+-      ExecutionContext::From(script_state), transferables.message_ports,
+-      exception_state);
++      caller, transferables.message_ports, exception_state);
+   if (exception_state.HadException()) {
+     return;
+   }
+@@ -216,6 +219,10 @@ void DedicatedWorker::postMessage(ScriptState* script_state,
+           ->StoreCurrentStackTrace("Worker.postMessage");
+   uint64_t trace_id = base::trace_event::GetNextGlobalTraceId();
+   transferable_message.trace_id = trace_id;
++  // Includes the pre-evaluation queue and the terminate-before-publish drop.
++  transferable_message.braid_worker_message = BraidWorkerMessage::WillPost(
++      braid_creator, caller, *options, token_,
++      BraidWorkerMessage::Target::kWorkerGlobal);
+   context_proxy_->PostMessageToWorkerGlobalScope(
+       std::move(transferable_message));
+   TRACE_EVENT_INSTANT(
+@@ -241,6 +248,10 @@ void DedicatedWorker::PostCustomEvent(
+     return;
+   }
+ 
++  auto braid_creator = BraidCreatorStream();
++  if (!braid_creator)
++    braid_creator =
++        BraidProducerStream::From(ExecutionContext::From(script_state));
+   StructuredSerializeOptions* options = StructuredSerializeOptions::Create();
+   if (!transfer.empty()) {
+     options->setTransfer(std::move(transfer));
+@@ -272,6 +283,9 @@ void DedicatedWorker::PostCustomEvent(
+           ->StoreCurrentStackTrace("Worker.PostCustomEvent");
+   uint64_t trace_id = base::trace_event::GetNextGlobalTraceId();
+   transferable_message.trace_id = trace_id;
++  // Custom event factories use a separate payload and dispatch path.
++  if (braid_creator)
++    braid_creator->Refuse("untracked-worker-custom-event");
+   context_proxy_->PostCustomEventToWorkerGlobalScope(
+       task_type, std::move(event_factory_callback),
+       std::move(event_factory_error_callback), std::move(transferable_message));
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.h b/third_party/blink/renderer/core/workers/dedicated_worker.h
+index 716d84f..f5ab5e3 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.h
+@@ -41,6 +41,7 @@
+ 
+ namespace blink {
+ 
++class BraidProducerStream;
+ class DedicatedWorkerMessagingProxy;
+ class ExceptionState;
+ class ExecutionContext;
+@@ -144,6 +145,10 @@ class CORE_EXPORT DedicatedWorker final
+   // process.
+   const blink::DedicatedWorkerToken& GetToken() const { return token_; }
+ 
++  std::shared_ptr<BraidProducerStream> BraidCreatorStream() const {
++    return braid_creator_stream_.lock();
++  }
++
+   DEFINE_ATTRIBUTE_EVENT_LISTENER(message, kMessage)
+ 
+   void ContextLifecycleStateChanged(
+@@ -212,6 +217,8 @@ class CORE_EXPORT DedicatedWorker final
+   // before |context_proxy_|.
+   blink::DedicatedWorkerToken token_;
+ 
++  // A retained Worker object cannot rebind its creator after window reuse.
++  const std::weak_ptr<BraidProducerStream> braid_creator_stream_;
+   const KURL script_request_url_;
+   Member<const WorkerOptions> options_;
+   Member<const FetchClientSettingsObjectSnapshot>
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+index 9bbb925..cc5a1af 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+@@ -50,6 +50,7 @@
+ #include "third_party/blink/renderer/core/execution_context/agent.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/execution_context/security_context_init.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_trace_events.h"
+@@ -425,6 +426,7 @@ void DedicatedWorkerGlobalScope::postMessage(ScriptState* script_state,
+                                              const PostMessageOptions* options,
+                                              ExceptionState& exception_state) {
+   TRACE_EVENT("blink.worker", "DedicatedWorkerGlobalScope::postMessage");
++  const auto braid_sender = BraidProducerStream::From(this);
+   Transferables transferables;
+   scoped_refptr<SerializedScriptValue> serialized_message =
+       PostMessageHelper::SerializeMessageByMove(script_state->GetIsolate(),
+@@ -439,9 +441,9 @@ void DedicatedWorkerGlobalScope::postMessage(ScriptState* script_state,
+   transferable_message.sender_origin =
+       GetExecutionContext()->GetSecurityOrigin()->IsolatedCopy();
+   // Disentangle the port in preparation for sending it to the remote context.
++  ExecutionContext* const caller = ExecutionContext::From(script_state);
+   transferable_message.ports = MessagePort::DisentanglePorts(
+-      ExecutionContext::From(script_state), transferables.message_ports,
+-      exception_state);
++      caller, transferables.message_ports, exception_state);
+   if (exception_state.HadException()) {
+     return;
+   }
+@@ -451,6 +453,9 @@ void DedicatedWorkerGlobalScope::postMessage(ScriptState* script_state,
+       WorkerThreadDebugger::From(script_state->GetIsolate());
+   transferable_message.sender_stack_trace_id =
+       debugger->StoreCurrentStackTrace("postMessage");
++  transferable_message.braid_worker_message = BraidWorkerMessage::WillPost(
++      braid_sender, caller, *options, token_,
++      BraidWorkerMessage::Target::kCreatorObject);
+   WorkerObjectProxy().PostMessageToWorkerObject(
+       std::move(transferable_message));
+ 
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
+index 4b30b69..b058067 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_messaging_proxy.cc
+@@ -330,9 +330,11 @@ void DedicatedWorkerMessagingProxy::PostMessageToWorkerObject(
+               std::move(context), GetExecutionContext(), *event);
+         },
+         perfetto::Flow::Global(event->GetTraceId()));
+-    worker_object_->DispatchEvent(*event);
++    BraidWorkerMessage::Dispatch(message.braid_worker_message, *worker_object_,
++                                 *event);
+   } else {
+-    worker_object_->DispatchEvent(*MessageEvent::CreateError());
++    BraidWorkerMessage::Dispatch(message.braid_worker_message, *worker_object_,
++                                 *MessageEvent::CreateError());
+   }
+   debugger->ExternalAsyncTaskFinished(message.sender_stack_trace_id);
+ }
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.cc b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+index 9a8c0c9..eb66d99 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+@@ -865,9 +865,11 @@ void WorkerGlobalScope::ReceiveMessage(BlinkTransferableMessage message) {
+               std::move(context), GetExecutionContext(), *message_event);
+         },
+         perfetto::Flow::Global(message_event->GetTraceId()));
+-    DispatchEvent(*message_event);
++    BraidWorkerMessage::Dispatch(message.braid_worker_message, *this,
++                                 *message_event);
+   } else {
+-    DispatchEvent(*MessageEvent::CreateError());
++    BraidWorkerMessage::Dispatch(message.braid_worker_message, *this,
++                                 *MessageEvent::CreateError());
+   }
+ 
+   if (debugger)

@@ -31,11 +31,13 @@ internal sealed class RegressionRunPostgresTestSupport : IAsyncDisposable
     }
 
     internal static async Task<RegressionRunPostgresTestSupport> CreateAsync(PostgresFixture fixture, int? migrations = null,
-        Func<RegressionCaseVersion, RegressionCaseVersion>? configure = null, byte[]? nativeBytes = null)
+        Func<RegressionCaseVersion, RegressionCaseVersion>? configure = null, byte[]? nativeBytes = null,
+        Func<RegressionCasePostgresTestSupport, Task>? beforeCaseSave = null)
     {
         var cases = await RegressionCasePostgresTestSupport.CreateAsync(fixture, migrations, nativeBytes);
         try
         {
+            if (beforeCaseSave is not null) await beforeCaseSave(cases);
             var value = cases.Version(1);
             if (configure is not null) value = configure(value);
             await cases.SaveAsync(cases.Actor, value);

@@ -15,7 +15,7 @@ compose_directory=$repository/deploy/compose
 source "$compose_directory/acceptance-lifecycle.sh"
 # shellcheck source=test-subnets.sh
 source "$compose_directory/test-subnets.sh"
-project=braid-accept-$(openssl rand -hex 4)
+project=braid-accept-$(openssl rand -hex 12)
 work=$(mktemp -d "${TMPDIR:-/tmp}/braid-accept.XXXXXXXX")
 chmod 0700 "$work"
 built_images=()
@@ -35,14 +35,14 @@ compose() {
 
 owned_objects() {
   local filter=label=com.docker.compose.project=$project
-  docker ps --all --quiet --filter "$filter"
-  docker volume ls --quiet --filter "$filter"
+  docker ps --all --quiet --filter "$filter" || return 1
+  docker volume ls --quiet --filter "$filter" || return 1
   docker network ls --quiet --filter "$filter"
 }
 
 # Every step is attempted; any cleanup failure or remaining owned object fails the run.
 cleanup() {
-  local status=$? cleanup_status=0
+  local status=$? cleanup_status=0 objects
   set +e
   acceptance_result "$status"
   status=$?
@@ -53,15 +53,18 @@ cleanup() {
       compose logs --no-color --timestamps >"$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project/services.log" 2>&1
     [[ -d $work/playwright ]] && cp -r "$work/playwright" "$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project/"
   fi
-  if [[ -n $(owned_objects) ]] && ! compose down --volumes --remove-orphans --timeout 30 >/dev/null 2>&1; then
+  objects=$(owned_objects) || cleanup_status=1
+  if [[ -n $objects || $cleanup_status != 0 ]] && ! compose down --volumes --remove-orphans --timeout 30 >/dev/null 2>&1; then
+    cleanup_status=1
     # Compose cannot render the stack without its settings (for example after an early failure);
-    # remove the project's labelled objects directly. The run still fails if any remain.
+    # still remove its labelled objects, preserving the failed teardown as the run result.
     local filter=label=com.docker.compose.project=$project
-    docker ps --all --quiet --filter "$filter" | xargs -r docker rm --force --volumes >/dev/null 2>&1
-    docker network ls --quiet --filter "$filter" | xargs -r docker network rm >/dev/null 2>&1
-    docker volume ls --quiet --filter "$filter" | xargs -r docker volume rm >/dev/null 2>&1
+    docker ps --all --quiet --filter "$filter" | xargs -r docker rm --force --volumes >/dev/null 2>&1 || cleanup_status=1
+    docker network ls --quiet --filter "$filter" | xargs -r docker network rm >/dev/null 2>&1 || cleanup_status=1
+    docker volume ls --quiet --filter "$filter" | xargs -r docker volume rm >/dev/null 2>&1 || cleanup_status=1
   fi
-  [[ -z $(owned_objects) ]] || { echo 'Owned compose objects remain.' >&2; cleanup_status=1; }
+  objects=$(owned_objects) || cleanup_status=1
+  [[ -z $objects ]] || { echo 'Owned compose objects remain.' >&2; cleanup_status=1; }
   if ((${#built_images[@]} > 0)); then
     docker image rm "${built_images[@]}" >/dev/null 2>&1 || cleanup_status=1
   fi
@@ -108,17 +111,37 @@ case ${BRAID_ACCEPTANCE_MODEL_FIXTURE:-false} in
 esac
 export BRAID_ACCEPTANCE_BUN_IMAGE=${BRAID_ACCEPTANCE_BUN_IMAGE:-$(sed -nE 's/^ARG BUN_IMAGE=(.+)$/\1/p' "$repository/deploy/container/Dockerfile")}
 
-build() {
-  local tag=$1
-  shift
-  echo "Building $tag"
-  docker build --quiet --tag "$tag" "$@" >/dev/null
-  built_images+=("$tag")
-}
+export BRAID_ACCEPTANCE_WORK=$work BRAID_ACCEPTANCE_PRODUCT_SOURCE=$repository
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+  BRAID_ACCEPTANCE_PRODUCT_COMMIT=$(git -C "$repository" rev-parse HEAD)
+  export BRAID_ACCEPTANCE_PRODUCT_COMMIT
+  # Build from the named commit even when the harness has local edits. Never
+  # attach its commit label to uncommitted or unrelated working-tree inputs.
+  if [[ -z ${BRAID_IMAGE:-} || -z ${BRAID_EDGE_IMAGE:-} || -z ${BRAID_WORKER_IMAGE:-} ||
+        -z ${BRAID_FERRULE_SERVICE_IMAGE:-} || -z ${BRAID_ENDPOINT_IMAGE:-} ]]; then
+    BRAID_ACCEPTANCE_PRODUCT_SOURCE=$work/product-source
+    mkdir "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
+    git -C "$repository" archive "$BRAID_ACCEPTANCE_PRODUCT_COMMIT" | tar -xf - -C "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
+  fi
+fi
 
-if [[ -z ${BRAID_IMAGE:-} ]]; then
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+  for binding in BRAID_IMAGE:braid BRAID_EDGE_IMAGE:edge BRAID_WORKER_IMAGE:braid-worker; do
+    setting=${binding%:*}
+    target=${binding#*:}
+    if [[ -z ${!setting:-} ]]; then
+      build "$target:$project" --file "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/deploy/container/Dockerfile" --target "$target" "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
+      export "$setting=$target:$project"
+    fi
+  done
+  if [[ -z ${BRAID_ENDPOINT_IMAGE:-} ]]; then
+    build "braid-mapping-endpoint:$project" --file "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/deploy/container/Dockerfile" \
+      --target braid-mapping-endpoint "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
+    export BRAID_ENDPOINT_IMAGE=braid-mapping-endpoint:$project
+  fi
+elif [[ -z ${BRAID_IMAGE:-} ]]; then
   for target in braid edge braid-worker; do
-    build "$target:$project" --file "$repository/deploy/container/Dockerfile" --target "$target" "$repository"
+    build "$target:$project" --file "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/deploy/container/Dockerfile" --target "$target" "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
   done
   export BRAID_IMAGE=braid:$project BRAID_EDGE_IMAGE=edge:$project BRAID_WORKER_IMAGE=braid-worker:$project
 fi
@@ -126,17 +149,43 @@ if [[ -z ${BRAID_FERRULE_SERVICE_IMAGE:-} ]]; then
   # A supplied native image must be a tag or registry digest of an engines/ferrule-host build.
   native=${BRAID_FERRULE_NATIVE_IMAGE:-}
   if [[ -z $native ]]; then
-    build "braid-ferrule-native:$project" "$repository/engines/ferrule-host"
+    build "braid-ferrule-native:$project" "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/engines/ferrule-host"
     native=braid-ferrule-native:$project
+  elif [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+    native_config=$(docker image inspect --format '{{.Id}}' "$native")
+    [[ $native_config =~ ^sha256:[0-9a-f]{64}$ &&
+       $(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$native_config") == \
+       "linux/amd64 $BRAID_ACCEPTANCE_PRODUCT_COMMIT" ]] || fail 'prebuilt native platform or source differs from the service build'
+    # BuildKit's FROM needs a repository reference. Use our own tag for the
+    # verified config so a caller changing their tag cannot change the base.
+    native=braid-ferrule-native:$project
+    docker image tag "$native_config" "$native"
+    built_images+=("$native")
   fi
-  container=$(docker create "$native")
+  container=$(docker create --label "com.docker.compose.project=$project" "$native")
   docker cp "$container:/ferrule-host" "$work/ferrule-host" >/dev/null
   docker rm "$container" >/dev/null
   native_digest=$(sha256sum "$work/ferrule-host" | cut -d' ' -f1)
   rm -f "$work/ferrule-host"
-  build "braid-ferrule-service:$project" --file "$repository/engines/ferrule-service/Dockerfile" \
-    --build-arg "BRAID_NATIVE_IMAGE=$native" --build-arg "BRAID_NATIVE_BINARY_SHA256=$native_digest" "$repository"
+  build "braid-ferrule-service:$project" --file "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/engines/ferrule-service/Dockerfile" \
+    --build-arg "BRAID_NATIVE_IMAGE=$native" --build-arg "BRAID_NATIVE_BINARY_SHA256=$native_digest" "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
   export BRAID_FERRULE_SERVICE_IMAGE=braid-ferrule-service:$project
+fi
+
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
+  args=()
+  if [[ -n ${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then args+=(--manifest "$BRAID_ENDPOINT_ACCEPTANCE_MANIFEST"); fi
+  python3 -B "$compose_directory/endpoint-images.py" prepare --work "$work" "${args[@]}" \
+    --image "server=$BRAID_IMAGE" --image "edge=$BRAID_EDGE_IMAGE" --image "worker=$BRAID_WORKER_IMAGE" \
+    --image "mappingEndpoint=$BRAID_ENDPOINT_IMAGE" --image "ferruleService=$BRAID_FERRULE_SERVICE_IMAGE"
+  # Keep digest-addressable input references. Freeze local tags to their Docker
+  # config IDs before any container, identity probe, browser restart or scale.
+  image_input() { jq -er --arg role "$1" '.images[$role].runAs' "$work/endpoint-image-inputs.json"; }
+  BRAID_IMAGE=$(image_input server)
+  BRAID_EDGE_IMAGE=$(image_input edge)
+  BRAID_WORKER_IMAGE=$(image_input worker)
+  BRAID_ENDPOINT_IMAGE=$(image_input mappingEndpoint)
+  BRAID_FERRULE_SERVICE_IMAGE=$(image_input ferruleService)
 fi
 
 for role in POSTGRES_ADMIN MIGRATOR RUNTIME INGEST CATALOG METADATA CREATOR REPORT DERIVATION MAINTENANCE \
@@ -186,7 +235,10 @@ export BRAID_SESSION_KEY_PEM BRAID_ENTRA_CLIENT_PEM BRAID_ACCEPTANCE_CLIENT_CERT
   BRAID_ENTRA_TENANT_ID BRAID_ENTRA_CLIENT_ID BRAID_ACCEPTANCE_SUBJECT BRAID_ACCEPTANCE_OBJECT_ID BRAID_ACCEPTANCE_ISSUER_PEM \
   BRAID_ACCEPTANCE_INGRESS_PEM BRAID_ACCEPTANCE_TRUST_PEM BRAID_ACCEPTANCE_SIGNING_KEY
 # The service's build identity is the digest of the exact worker binary recorded in its image.
-worker_digest=$(docker image inspect --format '{{index .Config.Labels "io.braid.ferrule.worker-sha256"}}' "$BRAID_FERRULE_SERVICE_IMAGE")
+BRAID_ACCEPTANCE_FERRULE_CONFIG=$(docker image inspect --format '{{.Id}}' "$BRAID_FERRULE_SERVICE_IMAGE")
+[[ $BRAID_ACCEPTANCE_FERRULE_CONFIG =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'service image config ID'
+export BRAID_ACCEPTANCE_FERRULE_CONFIG
+worker_digest=$(docker image inspect --format '{{index .Config.Labels "io.braid.ferrule.worker-sha256"}}' "$BRAID_ACCEPTANCE_FERRULE_CONFIG")
 [[ $worker_digest =~ ^[0-9a-f]{64}$ ]] || fail 'service image identity label'
 BRAID_FERRULE_SERVICE_IDENTITY=sha256:$worker_digest
 # Measure the trusted local image, including its installed compiler implementation. This is
@@ -194,7 +246,7 @@ BRAID_FERRULE_SERVICE_IDENTITY=sha256:$worker_digest
 # checks the build's provenance against the combined identity recorded here.
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --label "com.docker.compose.project=$project" --tmpfs /tmp:size=256m,mode=1777 \
-  --memory 3g --pids-limit 256 "$BRAID_FERRULE_SERVICE_IMAGE" identity >"$work/compiler-identity.json"
+  --memory 3g --pids-limit 256 "$BRAID_ACCEPTANCE_FERRULE_CONFIG" identity >"$work/compiler-identity.json"
 BRAID_FERRULE_COMPILE_TOOLCHAIN=$(bun -e '
   const fs = require("node:fs");
   const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -226,6 +278,16 @@ runtime_services=(server edge ferrule runs server-relay runs-relay issuer ingres
 echo "Starting $project from new volumes"
 start_on_test_subnets "$work/subnets.yml" "$work/up.log" "$networks" --detach --wait --wait-timeout 300 "${runtime_services[@]}" ||
   { tail -n 20 "$work/up.log" >&2; compose logs --no-color 2>&1 | tail -n 60 >&2; fail 'stack start'; }
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
+  verify_endpoint_images browser-start || fail 'browser stack image provenance'
+elif [[ ${BRAID_ENDPOINT_ACCEPTANCE_RUN:-} == stage ]]; then
+  BRAID_IMAGE=$(running_config server) || fail 'running Session server image'
+  BRAID_EDGE_IMAGE=$(running_config edge) || fail 'running edge image'
+  BRAID_WORKER_IMAGE=$(running_config runs) || fail 'running worker image'
+  BRAID_FERRULE_SERVICE_IMAGE=$(running_config ferrule) || fail 'running Ferrule replica images'
+  [[ $BRAID_FERRULE_SERVICE_IMAGE == "$BRAID_ACCEPTANCE_FERRULE_CONFIG" ]] || fail 'Ferrule changed after its identity report'
+  export BRAID_IMAGE BRAID_EDGE_IMAGE BRAID_WORKER_IMAGE BRAID_FERRULE_SERVICE_IMAGE
+fi
 for service in migrate blob-container storage-init session-keys; do
   [[ $(docker inspect --format '{{.State.ExitCode}}' "$(compose ps --all --quiet "$service")") == 0 ]] ||
     fail "$service exit status"
@@ -237,11 +299,7 @@ if [[ ${BRAID_ACCEPTANCE_MODEL_FIXTURE:-false} != true ]]; then
 fi
 
 # No container of the stack receives the Docker socket.
-for container in $(compose ps --all --quiet); do
-  if docker inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$container" | grep -q 'docker.sock'; then
-    fail 'a stack container mounts the Docker socket'
-  fi
-done
+verify_socket_free_stack || fail 'no Docker socket in the hosted stack'
 echo 'ok - no container mounts the Docker socket'
 
 # Owner preparation for the one signed-in user: the organization, an active principal with
@@ -315,9 +373,10 @@ else
 fi
 ! grep -q 'issuer refused' "$work/issuer.log" || fail "issuer refusals: $(grep -c 'issuer refused' "$work/issuer.log")"
 echo 'ok - every sign-in redeemed its code at the issuer without a refusal'
-for container in $(compose ps --quiet ferrule); do
-  [[ $(docker inspect --format '{{.State.Health.Status}}' "$container") == healthy ]] || fail 'service replica health'
-done
+# The browser returns the service to two replicas; a standalone stage uses the configured count.
+replicas=2
+if [[ ${BRAID_ACCEPTANCE_STAGE_ONLY:-false} == true ]]; then replicas=$BRAID_FERRULE_SERVICE_REPLICAS; fi
+verify_healthy_ferrule "$replicas" || fail 'Ferrule service replica inventory or health'
 echo 'ok - every Ferrule service replica is healthy'
 project_id=$(cat "$work/project-id" 2>/dev/null) || fail 'the client run recorded no project'
 compose run --rm --no-deps -T maintenance run-once "$BRAID_SESSION_ORGANIZATION_ID" "$project_id" \
@@ -332,5 +391,10 @@ echo "ok - maintenance observed the project's Blob objects: $(grep -o '"publicat
 if [[ -n ${BRAID_ACCEPTANCE_STAGE:-} && ${BRAID_ACCEPTANCE_STAGE_ONLY:-false} != true ]]; then
   echo "Running the follow-on stage $(basename -- "$BRAID_ACCEPTANCE_STAGE")"
   "$BRAID_ACCEPTANCE_STAGE" || fail 'follow-on stage'
+fi
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+  # Hand complete bytes to the waiting parent. The public path is still absent;
+  # any failure in this shell's EXIT cleanup makes the parent discard the file.
+  cat "$work/measured-endpoint.json" >"$BRAID_ENDPOINT_LOCAL_MANIFEST"
 fi
 acceptance_complete=true

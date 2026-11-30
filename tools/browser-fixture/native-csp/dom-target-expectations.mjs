@@ -63,6 +63,32 @@ const views = {
   "shadow-closed": shadow(true),
 };
 
+// Compare global rows, not a filtered per-page view. Adoption into the live
+// peer must not add either a production or a second receipt for that peer.
+export function assertNativeTargetReceipt(
+  mode,
+  original,
+  peer,
+  productions,
+  returns,
+) {
+  const { document, mutation } = cases[mode];
+  const target = {
+    none: "element",
+    remove: "document",
+    adopt: "document",
+    open: "open-shadow-element",
+    closed: "closed-shadow-element",
+  }[mutation];
+  assert.match(original, /^[0-9A-F]{32}$/);
+  if (mutation === "adopt") {
+    assert.match(peer, /^[0-9A-F]{32}$/);
+    assert.notEqual(original, peer);
+  }
+  assert.deepEqual(productions, [[original, "1", `${document}-element`, "0"]]);
+  assert.deepEqual(returns, [[original, "1", target]]);
+}
+
 export function assertTargetObservation(mode, originalUrl, observation) {
   assert(Object.hasOwn(cases, mode));
   const { document, mutation } = cases[mode];

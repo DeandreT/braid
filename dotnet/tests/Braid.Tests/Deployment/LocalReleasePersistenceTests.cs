@@ -96,7 +96,8 @@ public sealed class LocalReleasePersistenceTests(PostgresFixture fixture)
     [InlineData(null)]
     public async Task Replicas_must_independently_confirm_the_candidate_and_remain_ready_at_apply(int? migrations)
     {
-        await using var test = await Context.CreateAsync(fixture, migrations: migrations);
+        await using var test = await Context.CreateAsync(fixture, migrations: migrations,
+            beforeCaseSave: migrations.HasValue ? VerifyRefusalAndUpgradeFrom49Async : null);
         var target = test.Target.Reference;
         var actor = test.Actor;
         var one = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
@@ -138,6 +139,36 @@ public sealed class LocalReleasePersistenceTests(PostgresFixture fixture)
         Assert.True(await test.Store.RecordReplicaAsync(actor, target, await SecondProof(a), two));
         Assert.Equal(ReleaseWriteOutcome.Created, await test.Store.RequestAsync(actor, rollback));
         Assert.Equal(ReleaseTransitionOutcome.Activated, await test.Apply(rollback));
+    }
+
+    private static async Task VerifyRefusalAndUpgradeFrom49Async(RegressionCasePostgresTestSupport cases)
+    {
+        var database = cases.Case;
+        const string checksums = "SELECT array_agg(checksum ORDER BY version) FROM braid.schema_migrations";
+        const string readHistory = "SELECT version FROM braid.schema_migrations";
+        Assert.Equal(PostgresMigrationTests.CurrentChecksums.Take(49), await database.ScalarAsync<string[]>(checksums));
+        var revision = await database.ScalarAsync<string>("SELECT to_jsonb(r)::text FROM braid.mapping_revisions r");
+        var releaseLogin = database.RegressionConnectionString("braid_release_writer");
+        await PostgresExternalIdentityTestSupport.DeniedAsync(cases.WriterConnection, readHistory);
+        await PostgresExternalIdentityTestSupport.DeniedAsync(releaseLogin, readHistory);
+
+        // Both the first seed write and the release writer's first transaction must refuse the prefix.
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => cases.Writer.SaveAsync(cases.Actor, cases.Version(1)));
+        Assert.Equal("Build database contract unavailable.", refused.Message);
+        await using var releases = new PostgresLocalReleaseStore(releaseLogin, writer: true);
+        var target = new ReleaseTargetReference(cases.Mapping,
+            new(new(cases.Mapping.OrganizationId, cases.Mapping.ProjectId), Guid.NewGuid(), 1), Guid.NewGuid());
+        var member = new byte[32];
+        await Assert.ThrowsAsync<InvalidOperationException>(() => releases.RecordReplicaAsync(cases.Actor, target, null, member));
+        Assert.False(await database.ScalarAsync<bool>("SELECT EXISTS(TABLE braid.regression_cases) OR EXISTS(TABLE braid.release_replica_receipts)"));
+
+        await database.MigrateAsync();
+        Assert.Equal(PostgresMigrationTests.CurrentChecksums, await database.ScalarAsync<string[]>(checksums));
+        Assert.Equal(revision, await database.ScalarAsync<string>("SELECT to_jsonb(r)::text FROM braid.mapping_revisions r"));
+        await PostgresExternalIdentityTestSupport.DeniedAsync(cases.WriterConnection, readHistory);
+        await PostgresExternalIdentityTestSupport.DeniedAsync(releaseLogin, readHistory);
+        // The same writer now reaches the ordinary missing-target result. The caller then enrolls a real roster.
+        Assert.False(await releases.RecordReplicaAsync(cases.Actor, target, null, member));
     }
 
     [PostgresFact]
@@ -382,9 +413,10 @@ public sealed class LocalReleasePersistenceTests(PostgresFixture fixture)
         internal PostgresCase Case => Control.Runs.Cases.Case;
         internal ActorContext Actor => Control.Actor;
         internal static async Task<Context> CreateAsync(PostgresFixture fixture, int? migrations = null, bool documents = false, bool shipment = false,
-            byte[]? nativeBytes = null, BuildBackendIdentity? actualBackend = null, string? runtimeImage = null, byte[]? xmlExpected = null, bool contrl = false, BuildPersistenceTests.ByteCase? bytesCase = null, ReleasedDocumentSample? document = null)
+            byte[]? nativeBytes = null, BuildBackendIdentity? actualBackend = null, string? runtimeImage = null, byte[]? xmlExpected = null, bool contrl = false, BuildPersistenceTests.ByteCase? bytesCase = null, ReleasedDocumentSample? document = null,
+            Func<RegressionCasePostgresTestSupport, Task>? beforeCaseSave = null)
         {
-            var control = await BuildPersistenceTests.Context.CreateAsync(fixture, migrations: migrations, documents: documents, shipment: shipment, nativeBytes: nativeBytes, actualBackend: actualBackend, xmlExpected: xmlExpected, contrl: contrl, bytesCase: bytesCase, document: document, csvDialect: document?.Dialect);
+            var control = await BuildPersistenceTests.Context.CreateAsync(fixture, migrations: migrations, documents: documents, shipment: shipment, nativeBytes: nativeBytes, actualBackend: actualBackend, xmlExpected: xmlExpected, contrl: contrl, bytesCase: bytesCase, document: document, csvDialect: document?.Dialect, beforeCaseSave: beforeCaseSave);
             PostgresBuildQualificationStore? qualifications = null; PostgresLocalReleaseStore? releases = null;
             try
             {

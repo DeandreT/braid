@@ -137,11 +137,14 @@ remove an unrelated resource by name prefix.
 
 ## Native CSP qualification preflight
 
-The normal catalog command does not enable the collector. The separate
-`test:catalog-native-csp` entry point requires `--qualify`, `--pair`,
-`--pair-sha256` and `--origin`. It checks launch inputs only and then refuses:
-there is no admitted packaged-suite native cutoff adapter. It never launches
-Chromium, starts the operator, or substitutes the installed Playwright driver.
+**Native cutoff is disabled.** With `--qualify`, `test:catalog-native-csp` checks the immutable
+pair and the installed runner's resolution before dispatching Bun 1.4.5 and
+the locked Playwright CLI against `apps/web/playwright.catalog.config.ts`.
+The real `catalog-history.spec.ts` worker rechecks the pair and the identity
+of its `playwright` fixture, then refuses before the operator or Chromium can
+start. Preflight does not pass owner inputs into the worker, even if they are
+in the environment. A successful worker exit or a skipped test cannot
+authorize a run.
 
 ```sh
 bun run test:catalog-native-csp --qualify \
@@ -153,9 +156,9 @@ Use an offline Linux x64 guest, with only `lo` present and up so the packaged
 HTTP service can listen on `127.0.0.1`. This is not the network setup used by
 the standalone intercepted-page control. Stage the pair on a root-owned,
 read-only ext4 snapshot and invoke the entry point as an unprivileged user.
-Give the exact read origin from the existing catalog operator configuration,
-not a development proxy. The future adapter must verify this origin against
-the released operator and retain the product owner's independent cleanup.
+Give the exact read origin from the existing catalog operator configuration.
+The packaged fixture binds that origin and its checkout's `operator.mjs`;
+the operator checks its release record and configured origin before provisioning.
 
 The record is JSON with `schemaVersion: "braid.catalog-native-csp-pair.v1"`,
 `chromeVersion: "157.0.8090.0"`, `driverVersion: "1.64.0"` and `files`, a
@@ -167,16 +170,120 @@ The pinned Playwright Core manifest has no `main` or `type` override. Its
 ordered root conditions are `types` (`./index.d.ts`), `import` (`./index.mjs`),
 `require` and `default` (both `./index.js`). The record must pin all those
 files and the fixed exported subpaths. Admission selects `driver/index.js`
-explicitly; it does not look up an installed driver by package name.
-Pass the independently admitted SHA-256 of the record with `--pair-sha256`.
-This proves byte identity against that pin, not the provenance or behavior of
-an arbitrary pair. Do not substitute stock components or use a writable
-installation. The future runner must use the verified entry and exact module
-instance for the entire browser lane, explicitly request the Chromium
-sandbox, and use new private home and temporary directories.
+explicitly. Supply the independently admitted record hash with `--pair-sha256`.
+The `playwright/test` entry **and** its `playwright/lib/index.js` worker
+implementation must resolve `playwright-core` to that very file on the
+snapshot. A stock `bun install`, a byte-identical copy at another path or
+setting `BRAID_CHROMIUM_EXECUTABLE` does not provide this installation.
+The worker compares the actual fixture object, CJS export, bundle's
+in-process singleton, Chromium object and connection. It also requires the
+paired driver's launch-owned terminal reader. No module alias is installed
+by this command.
 
-The generation guard is an **unwired, runner-local contract**. Its fields
-are not CDP fields, and its structural controls do not prove native behavior.
+### Check the packaged worker without a browser
+
+With the frozen workspace dependencies installed, this negative control uses
+the normal package CLI, config, spec and automatic worker fixtures. It needs
+neither a private stack nor a display. Run from the repository root with
+`BRAID_CATALOG_NATIVE_PAIR_SHA256` and `BRAID_CATALOG_OWNER_RELEASE_SHA256` unset:
+
+```sh
+BRAID_CATALOG_BASE_URL=http://127.0.0.1:45921 \
+BRAID_CATALOG_NATIVE_PAIR=/missing/pair.json \
+  bun run --cwd apps/web test:e2e --config playwright.catalog.config.ts \
+  --project=catalog-native-preflight catalog-history.spec.ts
+```
+
+Expect exit **1** from driver admission: the worker requires both the immutable
+record and its independently admitted SHA-256. Either pair input selects
+preflight. Unset both pair inputs and the diagnostic release pin for ordinary
+unqualified catalog runs. To exercise both named projects without any product
+or browser inputs:
+
+```sh
+bun run --cwd apps/web test:e2e --config ../../tools/catalog-browser/fixtures/playwright.config.ts
+```
+
+These controls check real worker admission, entry/instance mismatches and ordinary failed setup.
+They also run the real `CatalogOwner` against a child that cannot issue a
+ready record: shutdown sends only EOF, joins the same child once, and retains
+both errors if the browser and operator refuse. The child's exit is observed
+while the same runner's `launchProcess` is holding its non-browser child in
+ordinary close. With the measured patched bundle the driver also reports
+one unforced close and an absent terminal record. A deliberately missing
+executable exercises cancellation of the pinned driver's loader retry before
+a browser can start. On Windows the ordinary
+worker refuses the unavailable Unix file-permission contract. The same
+controls run from `check:catalog-native-csp` with the locked dependencies installed.
+
+### Run the paired owner diagnostic in the admitted guest
+
+`--diagnose-owners` is a separate, non-collecting action. It needs the **same**
+immutable pair, natural runner resolution and loopback-only guest as preflight,
+plus the existing released catalog stack and independent resource observer
+described above. Export the exact checkout operator, absolute private config
+and manifest paths from that release. Supply an independent hash of its
+existing `braid.catalog-browser-release.v1` file:
+
+```sh
+bun run test:catalog-native-csp --diagnose-owners \
+  --pair /inputs/pair/pair.json --pair-sha256 "$ADMITTED_PAIR_SHA256" \
+  --origin http://127.0.0.1:45921 --owner-release-sha256 "$ADMITTED_OWNER_RELEASE_SHA256"
+```
+
+The command checks the release bytes, config/operator digests, approval
+fields, checkout, origin and paths. Only then does it invoke
+`bun run test:catalog-browser --project=catalog-paired-owner-diagnostic` via
+the existing Xvfb launcher. The actual `playwright.catalog.config.ts` worker
+rechecks admission. The release pin is data, not a collector flag: a missing
+pair, a writable pair, an unbound core, or a held release still refuses.
+The real operator independently validates its release, observer, publications,
+source and fixture before provisioning. Its validated manifest must match the
+released fixture ID before browser launch.
+
+`packaged-runner.mjs` uses the admitted worker's own Chromium launcher and
+checks the returned browser type, in-process mapping, native root, original
+child and `/proc/<pid>/exe`. Its headed sandboxed launch uses a private home
+and profile temporary directory. One `ProducerJournalOwner` spans all tests.
+Playwright's per-test context factory creates each context; the worker binds
+its exact non-default CDP ID and new native journal ID before the ordinary
+page fixture runs. `catalog-owner-diagnostic.spec.ts` uses those same
+fixtures in one worker, in order:
+
+1. Strictly enroll a fresh empty context. Prepare on the original root,
+   perform the factory's ordinary close, and verify its signed retirement.
+2. Strictly enroll the next fresh context. Let the built-in page fixture
+   create the original `about:blank` document. Bind its actual target and
+   main frame to the signed `promise-job-ownership-unavailable` refusal before
+   the test receives the page. The diagnostic does not navigate or run actor
+   script. Require the original root to refuse `prepare-context`, close the
+   context once, observe this host and context disappear, and require
+   `verify-context` to refuse with the same reason.
+3. With both rosters empty, submit only a **refusal** browser checkpoint,
+   anchored to the same durable prefix. Check both enrollments, the exact
+   birth/refusal, the empty-context fences and the absence of producer or
+   successful browser preparation. Close the original browser once. The
+   paired driver's reader must observe normal unforced exit and clean stderr
+   EOF **without** a terminal signature. Product shutdown/EOF and child
+   reconciliation proceed concurrently, including on partial setup or failure.
+
+On an externally witnessed diagnostic, require both Playwright tests to pass,
+the original root and frame records, context prefixes/tickets and refused
+tickets, and the `refusal.json` in the new private `catalog-native-*/journal`.
+Combine them with the normal operator ledger and the observer's independent
+cleanup receipt. The outer command **still exits 1** through `requireNativeCutoff()`;
+that exit alone proves nothing. The diagnostic has no clean browser-end
+signing path. A missing, timed-out or forced result remains a failure. The
+ordinary packaged scenario still needs complete native script-job ownership.
+The [separate streaming controls](../browser-fixture/native-csp/producer-journal.md#paired-guest-cases)
+exercise bounded downstream read, cancel, error and abandonment through
+the real HTTP and browser paths on the admitted pair.
+
+### Separate generation contract controls
+
+`qualification-generations.mjs` models requirements on a complete provider.
+Its fields are not CDP fields; its structural controls do not supply evidence
+to the packaged runner.
 Keep the original driver root session (not the child returned by
 `newBrowserCDPSession()`), epoch, and global journal through
 ordinary per-test context closes and final browser verification:
@@ -234,13 +341,17 @@ ordinary per-test context closes and final browser verification:
 5. The final retirement control is **failure-only**. The future owner must
    perform one ordinary browser close and require both the expected unforced
    exit of the original child and retained evidence authenticating the actual
-   terminal head after the debugger pipe closes. Chromium closes that pipe
+    terminal head after the debugger pipe closes. Chrome must accept the close
+    command on the armed root before teardown; its disconnect fallback can
+    otherwise produce the same zero exit. Chromium closes that pipe
    before destroying profiles; a close reply, EOF, or Playwright's resolved
    close promise is not proof. Authenticate the same frozen ticket against
    retained evidence of the original session and epoch, never a replacement
-   session or a shorter valid prefix. No retained transport or
-   browser-only producer representation is supplied here. Timeout, missing,
-   partial, lost, foreign, or forced outcomes refuse. Product-owner
+    session or a shorter valid prefix. The experimental
+    [producer journal](../browser-fixture/native-csp/producer-journal.md)
+    and [single-document transport](../browser-fixture/native-csp/document-receipts.md)
+    are isolated paired controls. Neither is an admitted packaged adapter.
+    Timeout, missing, partial, lost, foreign, or forced outcomes refuse. Product-owner
    reconciliation remains independent and without retries: an enclosing
    owner must revoke a hung browser lane and reach product shutdown without
    waiting for the browser close promise.

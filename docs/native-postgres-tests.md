@@ -30,13 +30,19 @@ this same fixture rather than introducing another database implementation.
 Each fixture creates its own marked data directory, bootstrap identity and
 random test passwords. It starts PostgreSQL as an owned child on an unused
 loopback port, disables statement logging, and verifies the server's version,
-listen address and exact data directory. The short-lived init password file is
-removed after initialization. Existing restricted application roles, migrations
-and per-case databases are reused unchanged.
+listen address, exact data directory and UTC time zone. UTC keeps the textual
+catalog representation of timestamp defaults stable across Windows time zones.
+The short-lived init password file is removed after initialization. Existing
+restricted application roles, migrations and per-case databases are reused
+unchanged.
 
-Native connection setup has a 15-second allowance for Windows to create each
-backend process. This does not retry failed operations or change the independent
-query/lock deadlines; the Docker transport retains its shorter connection budget.
+Native `initdb` has up to four minutes for catalog creation and the final disk
+sync. Creating a fresh per-case database has a separate 90-second deadline;
+its unpooled bootstrap connection caps individual lock waits at 15 seconds and
+preserves any tighter limit. Neither operation is retried. Readiness probes use
+the same 15-second connection allowance as other native connections, within
+one 30-second deadline for server admission. Ordinary fixture commands keep
+their 15-second budget.
 
 Restart uses fast shutdown and the same data and port. Before asking `pg_ctl`
 to stop anything, the host verifies the directory marker, live child handle and

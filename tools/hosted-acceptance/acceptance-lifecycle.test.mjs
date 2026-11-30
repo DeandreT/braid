@@ -33,7 +33,13 @@ const bashPath = (path) =>
 function run(
   script,
   commands,
-  { held = false, cleanupFails = false, stageOnly = false } = {},
+  {
+    held = false,
+    cleanupFails = false,
+    stageOnly = false,
+    inventoryFails = false,
+    downFails = false,
+  } = {},
 ) {
   const source = readFileSync(
     new URL(`../../deploy/compose/${script}`, import.meta.url),
@@ -54,6 +60,7 @@ function run(
   mkdirSync(join(work, "playwright"), { recursive: true });
   writeFileSync(join(work, "playwright", "evidence.txt"), "synthetic evidence");
   try {
+    const trace = join(root, "fallback");
     const result = spawnSync(
       bash,
       [
@@ -67,15 +74,23 @@ project=braid-fixture
 BRAID_ACCEPTANCE_LOG_DIRECTORY=$3
 built_images=()
 runtime_image=
-owned_objects() { :; }
+owned_objects() {
+  if [[ ${downFails} == true && ! -e $trace ]]; then echo owned; fi
+  return ${inventoryFails ? 1 : 0}
+}
 compose() {
   case "$1" in
     logs) printf 'synthetic service diagnostics\\n' ;;
     ps) : ;;
+    down) echo down >>"$trace"; return 1 ;;
     *) return 91 ;;
   esac
 }
-docker() { return 92; }
+trace=$4
+docker() {
+  if [[ ${downFails} == true ]]; then echo "$1" >>"$trace"; return 0; fi
+  [[ $1 == ps ]] && return ${inventoryFails ? 1 : 0}; return 92
+}
 settlement_status() { return 0; }
 ${cleanupFails ? "rm() { return 1; }" : ""}
 ${cleanup}
@@ -84,6 +99,7 @@ ${commands}`,
         bashPath(helper),
         bashPath(work),
         bashPath(logs),
+        bashPath(trace),
       ],
       {
         encoding: "utf8",
@@ -99,6 +115,9 @@ ${commands}`,
     assert.equal(result.error, undefined, "The isolated shell must settle.");
     return {
       ...result,
+      fallback: existsSync(trace)
+        ? readFileSync(trace, "utf8").trim().split("\n")
+        : [],
       diagnostics: existsSync(
         join(
           logs,
@@ -116,6 +135,12 @@ ${commands}`,
 }
 
 for (const script of ["acceptance-test.sh", "endpoint-acceptance-test.sh"]) {
+  test(`${script}: an unreadable cleanup inventory cannot pass`, () => {
+    const result = run(script, "acceptance_complete=true", {
+      inventoryFails: true,
+    });
+    assert.equal(result.status, 1);
+  });
   test(`${script}: only completed stages allow a zero exit`, () => {
     const complete = run(script, "acceptance_complete=true");
     assert.equal(complete.status, 0);
@@ -175,6 +200,63 @@ test("cleanup failure still fails a completed acceptance", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Cleanup of owned resources failed/);
   assert.doesNotMatch(result.stdout, /Acceptance passed/);
+});
+
+test("a failed compose down fails the run even when label cleanup completes", () => {
+  const result = run("acceptance-test.sh", "acceptance_complete=true", {
+    downFails: true,
+  });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.fallback, ["down", "ps", "network", "volume"]);
+  assert.doesNotMatch(result.stdout, /Acceptance passed/);
+});
+
+test("local manifest appears only after outer success and never replaces a competing destination", () => {
+  const root = mkdtempSync(join(tmpdir(), "braid-manifest-promotion-"));
+  try {
+    const result = spawnSync(
+      bash,
+      [
+        "--noprofile",
+        "--norc",
+        "-c",
+        `
+set -euo pipefail
+source "$1"
+compose_directory=$(dirname "$1")
+if [[ $3 == windows ]]; then python3() { python "$@"; }; fi
+cd "$2"
+destination=$PWD/manifest.json
+outer() {
+  [[ ! -e $destination ]] || return 90
+  printf 'measured inputs' >"$BRAID_ENDPOINT_LOCAL_MANIFEST"
+  [[ ! -e $destination ]] || return 91
+  if [[ $1 == occupied ]]; then printf 'other owner' >"$destination"; fi
+  [[ $1 != failed ]] || return 7
+}
+result=0
+run_with_local_manifest "$destination" outer failed || result=$?
+[[ $result == 7 && ! -e $destination ]]
+run_with_local_manifest "$destination" true && exit 92
+[[ ! -e $destination ]]
+run_with_local_manifest "$destination" outer occupied && exit 93
+[[ $(cat "$destination") == 'other owner' ]]
+rm -- "$destination"
+run_with_local_manifest "$destination" outer complete
+[[ $(cat "$destination") == 'measured inputs' ]]
+[[ -z $(find . -name '.braid-qualification.*') ]]
+`,
+        "manifest-promotion",
+        bashPath(helper),
+        bashPath(root),
+        windows ? "windows" : "linux",
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("standalone client acceptance requires completion and does not claim browser qualification", () => {

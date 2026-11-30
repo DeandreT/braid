@@ -1,0 +1,1075 @@
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -909,6 +909,8 @@
+     RenderFrameHostImpl* host,
+     mojo::BinderMapWithContext<RenderFrameHost*>* map) {
+   map->Add<blink::mojom::BraidReceiver>(base::BindRepeating(&protocol::BindBraidReceiver));
++  map->Add<blink::mojom::BraidDocumentReceipt>(
++      base::BindRepeating(&protocol::BindBraidDocumentReceipt));
+   // Register empty binders for interfaces not bound by content but requested
+   // by blink.
+   // This avoids renderer kills when no binder is found in the absence of the
+--- a/content/browser/browser_main_runner_impl.cc
++++ b/content/browser/browser_main_runner_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "content/browser/browser_main_runner_impl.h"
++#include "content/browser/devtools/protocol/braid_receiver.h"
+
+ #include <memory>
+
+@@ -181,6 +182,7 @@
+     main_loop_.reset(nullptr);
+
+     is_shutdown_ = true;
++    protocol::BraidReceiptBrowserShutdown();
+   }
+ }
+
+--- a/content/browser/devtools/devtools_pipe_handler.cc
++++ b/content/browser/devtools/devtools_pipe_handler.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "content/browser/devtools/devtools_pipe_handler.h"
++#include "content/browser/devtools/protocol/braid_receiver.h"
+
+ #include "base/containers/span.h"
+ #include "base/task/thread_pool.h"
+@@ -69,12 +70,12 @@
+     return true;
+   }
+
+-  static void Shutdown(std::unique_ptr<PipeIOBase> pipe_io) {
++  static bool Shutdown(std::unique_ptr<PipeIOBase> pipe_io) {
+     if (!pipe_io)
+-      return;
++      return false;
+     auto thread = std::move(pipe_io->thread_);
+     pipe_io->shutting_down_.Set();
+-    pipe_io->ClosePipe();
++    const bool closed = pipe_io->ClosePipe();
+     // Post self destruction on the custom thread if it's running.
+     if (thread->task_runner()) {
+       thread->task_runner()->DeleteSoon(FROM_HERE, std::move(pipe_io));
+@@ -86,11 +87,12 @@
+         {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN,
+          base::WithBaseSyncPrimitives(), base::TaskPriority::BEST_EFFORT})
+         ->DeleteSoon(FROM_HERE, std::move(thread));
++    return closed;
+   }
+
+  protected:
+   virtual void StartMainLoop() {}
+-  virtual void ClosePipe() = 0;
++  virtual bool ClosePipe() = 0;
+
+   std::unique_ptr<base::Thread> thread_;
+   base::AtomicFlag shutting_down_;
+@@ -152,16 +154,17 @@
+         base::BindOnce(&PipeReaderBase::ReadLoop, base::Unretained(this)));
+   }
+
+-  void ClosePipe() override {
++  bool ClosePipe() override {
+ // Concurrently discard the pipe handles to successfully join threads.
+ #if BUILDFLAG(IS_WIN)
+     // Cancel pending synchronous read.
+     CancelIoEx(read_handle_, nullptr);
+     ScopedInvalidParameterHandlerOverride invalid_parameter_handler_override;
+-    _close(read_fd_);
++    const bool closed = _close(read_fd_) == 0;
+     read_handle_ = INVALID_HANDLE_VALUE;
++    return closed;
+ #else
+-    shutdown(read_fd_, SHUT_RDWR);
++    return shutdown(read_fd_, SHUT_RDWR) == 0;
+ #endif
+   }
+
+@@ -239,13 +242,14 @@
+   }
+
+  protected:
+-  void ClosePipe() override {
++  bool ClosePipe() override {
+ #if BUILDFLAG(IS_WIN)
+     ScopedInvalidParameterHandlerOverride invalid_parameter_handler_override;
+-    _close(write_fd_);
++    const bool closed = _close(write_fd_) == 0;
+     write_handle_ = INVALID_HANDLE_VALUE;
++    return closed;
+ #else
+-    shutdown(write_fd_, SHUT_RDWR);
++    return shutdown(write_fd_, SHUT_RDWR) == 0;
+ #endif
+   }
+
+@@ -434,11 +438,14 @@
+
+   // Disconnect from the target.
+   CHECK(browser_target_, base::NotFatalUntil::M159);
++  const std::string target = browser_target_->GetId();
+   browser_target_->DetachClient(this);
+   browser_target_ = nullptr;
+
+-  PipeIOBase::Shutdown(std::move(pipe_reader_));
+-  PipeIOBase::Shutdown(std::move(pipe_writer_));
++  const bool reader_closed = PipeIOBase::Shutdown(std::move(pipe_reader_));
++  const bool writer_closed = PipeIOBase::Shutdown(std::move(pipe_writer_));
++  if (reader_closed && writer_closed)
++    protocol::BraidReceiptPipeShutdown(target);
+ }
+
+ DevToolsPipeHandler::~DevToolsPipeHandler() {
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_document_receipt_log.h
+@@ -0,0 +1,86 @@
++// Original document's ordered messages on one Mojo receiver, on the UI thread.
++// The receiver and this log outlive the frame. Neither owns a browser cutoff.
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_DOCUMENT_RECEIPT_LOG_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_DOCUMENT_RECEIPT_LOG_H_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace content::protocol {
++
++class BraidDocumentReceiptLog {
++ public:
++  static constexpr uint32_t kLimit = 4096;
++
++  void Open(bool original_matches) {
++    if (!original_matches || opened_ || closed_) {
++      Fail();
++      return;
++    }
++    opened_ = true;
++  }
++
++  void Produced(uint32_t sequence, bool enforced_inline_style) {
++    if (!active() || dispatched_.size() >= kLimit ||
++        sequence != dispatched_.size() + 1) {
++      Fail();
++      return;
++    }
++    dispatched_.push_back(false);
++    Append('P', sequence, enforced_inline_style ? "inline-style" : "other");
++  }
++
++  void Returned(uint32_t sequence, const char* native_target) {
++    if (!active() || sequence == 0 || sequence > dispatched_.size() ||
++        dispatched_[sequence - 1]) {
++      Fail();
++      return;
++    }
++    dispatched_[sequence - 1] = true;
++    ++returns_;
++    Append('R', sequence, native_target);
++  }
++
++  void Retire(uint32_t produced) {
++    if (!active() || produced != dispatched_.size() || returns_ != produced) {
++      Fail();
++      return;
++    }
++    retired_ = true;
++  }
++
++  void Disconnect() {
++    if (!retired_ || closed_)
++      Fail();
++    closed_ = true;
++  }
++
++  void Fail() { failed_ = true; }
++  bool settled() const { return retired_ && closed_ && !failed_; }
++  bool opened() const { return opened_; }
++  bool active() const { return opened_ && !closed_ && !retired_ && !failed_; }
++  bool failed() const { return failed_; }
++  const std::string& records() const { return records_; }
++
++ private:
++  void Append(char kind, uint32_t sequence, const char* detail) {
++    records_ += kind;
++    records_ += ':';
++    records_ += std::to_string(sequence);
++    records_ += ':';
++    records_ += detail;
++    records_ += '\n';
++  }
++
++  std::string records_;
++  std::vector<bool> dispatched_;
++  uint32_t returns_ = 0;
++  bool opened_ = false;
++  bool retired_ = false;
++  bool closed_ = false;
++  bool failed_ = false;
++};
++
++}  // namespace content::protocol
++#endif
+--- a/content/browser/devtools/protocol/braid_receiver.h
++++ b/content/browser/devtools/protocol/braid_receiver.h
+@@ -4,5 +4,9 @@
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ namespace content {class RenderFrameHost;namespace protocol {
+ void BindBraidReceiver(RenderFrameHost*,mojo::PendingReceiver<blink::mojom::BraidReceiver>);
++void BindBraidDocumentReceipt(
++    RenderFrameHost*, mojo::PendingReceiver<blink::mojom::BraidDocumentReceipt>);
++void BraidReceiptPipeShutdown(const std::string& browser_target);
++void BraidReceiptBrowserShutdown();
+ }}
+ #endif
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -7,6 +7,11 @@
+ #include <string.h>
+ #include "content/browser/devtools/protocol/braid_inventory.h"
+ #include "content/browser/devtools/protocol/braid_receiver.h"
++#include "content/browser/devtools/protocol/braid_document_receipt_log.h"
++#include "base/no_destructor.h"
++#include "base/process/process_handle.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include <cstdio>
+ #include "content/public/browser/document_service.h"
+ #include "content/browser/renderer_host/page_lifecycle_state_manager.h"
+ #include "content/browser/renderer_host/render_view_host_impl.h"
+@@ -109,6 +114,9 @@
+ // Browser UI-sequence authority for this *document* inventory. Renderer
+ // producers are not inferred from it. Native clean admission is intentionally absent.
+ struct BraidInventory {
++  BraidDocumentReceiptLog document_receipts;
++  std::string receipt_document;
++  std::string prepared_receipt_digest;
+   std::string run,epoch,snapshot,prepared_digest,checkpoint,failure;
+   std::array<uint8_t,32> key{};
+   std::vector<std::string> records;
+@@ -147,6 +155,220 @@
+ bool BraidHex(const std::string& value,size_t length) {
+   return value.size()==length && value.find_first_not_of("0123456789abcdef")==std::string::npos;
+ }
++
++// The frame broker supplies the original identity at bind, not the calling
++// document's assertion in Open(). The independent receiver must still accept
++// messages already sent when the last frame and its DocumentService disappear.
++class OriginalDocumentReceipt final
++    : public blink::mojom::BraidDocumentReceipt {
++ public:
++  explicit OriginalDocumentReceipt(std::shared_ptr<BraidInventory> inventory)
++      : inventory_(std::move(inventory)) {}
++  ~OriginalDocumentReceipt() override {
++    inventory_->document_receipts.Disconnect();
++  }
++
++  void Open(const std::string& epoch, const std::string& generation) override {
++    inventory_->document_receipts.Open(epoch == inventory_->epoch &&
++                                       generation ==
++                                           inventory_->receipt_document);
++  }
++  void Produced(uint32_t sequence, bool enforced_inline_style) override {
++    inventory_->document_receipts.Produced(sequence, enforced_inline_style);
++  }
++  void Returned(uint32_t sequence,
++                blink::mojom::BraidDispatchTarget target) override {
++    using Target = blink::mojom::BraidDispatchTarget;
++    switch (target) {
++      case Target::kDocument:
++        inventory_->document_receipts.Returned(sequence, "document");
++        break;
++      case Target::kElement:
++        inventory_->document_receipts.Returned(sequence, "element");
++        break;
++      case Target::kShadowElement:
++        inventory_->document_receipts.Returned(sequence, "shadow-element");
++        break;
++    }
++  }
++  void Retire(uint32_t produced) override {
++    inventory_->document_receipts.Retire(produced);
++  }
++  void UnsupportedChild(blink::mojom::BraidUntrackedChild kind) override {
++    using Child = blink::mojom::BraidUntrackedChild;
++    if (inventory_->document_receipts.active()) {
++      switch (kind) {
++        case Child::kDedicatedWorker:
++          inventory_->Fail("unsupported-dedicated-worker");
++          break;
++        case Child::kSharedWorker:
++          inventory_->Fail("unsupported-shared-worker");
++          break;
++        case Child::kWorklet:
++          inventory_->Fail("unsupported-worklet");
++          break;
++      }
++    }
++    inventory_->document_receipts.Fail();
++  }
++  void Lost() override { inventory_->document_receipts.Fail(); }
++
++ private:
++  const std::shared_ptr<BraidInventory> inventory_;
++};
++
++bool DocumentReceiptsSettled(const BraidInventory& run) {
++  return !run.prepared_receipt_digest.empty() &&
++         run.document_receipts.settled() && run.verified && run.context_gone &&
++         run.live.empty() && run.failure.empty();
++}
++
++std::string ReceiptStatement(const BraidInventory& run,
++                             const std::string& journal) {
++  const auto records = crypto::hash::Sha256(run.document_receipts.records());
++  return "braid-document-dispatch-v1:" + run.run + ":" + run.epoch + ":" +
++         run.snapshot + ":" + run.checkpoint + ":" + run.Digest() + ":" +
++         run.receipt_document + ":" + run.prepared_receipt_digest + ":" +
++         base::HexEncodeLower(records) + ":" + journal;
++}
++
++// Only a live root can arm this single-use witness. Retain its native state,
++// not just the driver's pre-close digest. Never retain an RFH or browser
++// context.
++struct DocumentReceiptEnd {
++  std::shared_ptr<BraidInventory> run;
++  std::string browser_target;
++  std::string journal;
++  crypto::keypair::PrivateKey signing_key =
++      crypto::keypair::PrivateKey::GenerateEd25519();
++  bool pipe_shutdown = false;
++};
++
++std::unique_ptr<DocumentReceiptEnd>& ReceiptEnd() {
++  static base::NoDestructor<std::unique_ptr<DocumentReceiptEnd>> end;
++  return *end;
++}
++}  // namespace
++
++void BindBraidDocumentReceipt(
++    RenderFrameHost* host,
++    mojo::PendingReceiver<blink::mojom::BraidDocumentReceipt> pipe) {
++  auto* frame = static_cast<RenderFrameHostImpl*>(host);
++  auto* slot = static_cast<BraidSlot*>(
++      frame->GetBrowserContext()->GetUserData(&kBraidSlot));
++  if (!slot || !slot->run)
++    return;
++  auto& run = *slot->run;
++  if (!frame->IsActive() || !run.snapshot.empty() ||
++      !run.receipt_document.empty()) {
++    run.document_receipts.Fail();
++    return;
++  }
++  const auto generation = frame->GetDocumentToken().ToString();
++  if (!run.live.contains(generation)) {
++    run.document_receipts.Fail();
++    return;
++  }
++  run.receipt_document = generation;
++  mojo::MakeSelfOwnedReceiver(
++      std::make_unique<OriginalDocumentReceipt>(slot->run), std::move(pipe));
++}
++
++Response BrowserHandler::ReadBraidDocumentReceipts(const std::string& run,
++                                                   std::string* generation,
++                                                   std::string* records,
++                                                   bool* opened,
++                                                   bool* settled,
++                                                   bool* disposed,
++                                                   bool* failed) {
++  if (!braid_ || braid_->run != run)
++    return Response::ServerError("unknown receipt run");
++  *generation = braid_->receipt_document;
++  *records = braid_->document_receipts.records();
++  *opened = braid_->document_receipts.opened();
++  *settled = braid_->document_receipts.settled();
++  *disposed = braid_->context_gone && braid_->live.empty();
++  *failed = braid_->document_receipts.failed() || !braid_->failure.empty();
++  return Response::Success();
++}
++
++Response BrowserHandler::PrepareBraidDocumentReceipt(
++    const std::string& run,
++    int revision,
++    const std::string& inventory,
++    const std::string& digest,
++    const std::string& checkpoint,
++    const std::string& generation,
++    const std::string& receipt_digest,
++    std::string* ticket,
++    std::string* disposition) {
++  if (!braid_ || braid_->run != run || session()->GetRootSession() != session())
++    return Response::ServerError("unknown original receipt root");
++  const auto& log = braid_->document_receipts;
++  if (!log.active() || braid_->receipt_document != generation ||
++      !braid_->live.contains(generation) || !braid_->snapshot.empty() ||
++      receipt_digest !=
++          base::HexEncodeLower(crypto::hash::Sha256(log.records()))) {
++    braid_->document_receipts.Fail();
++    return Response::ServerError("original receipt prefix changed");
++  }
++  // Both snapshots are checked on the same browser UI sequence, without
++  // stopping the renderer or sealing its stream against further production.
++  braid_->prepared_receipt_digest = receipt_digest;
++  return PrepareBraidFence(run, revision, inventory, digest, checkpoint, ticket,
++                           disposition);
++}
++
++Response BrowserHandler::ArmBraidDocumentReceiptEnd(
++    const std::string& run,
++    const std::string& ticket,
++    const std::string& journal,
++    const std::string& signature,
++    std::string* public_key) {
++  if (!braid_ || braid_->run != run || braid_->snapshot != ticket ||
++      ticket.empty() || session()->GetRootSession() != session() ||
++      !DocumentReceiptsSettled(*braid_) || !BraidHex(journal, 64) ||
++      !BraidHex(signature, 128) || ReceiptEnd()) {
++    return Response::ServerError("original document receipt end unavailable");
++  }
++  std::array<uint8_t, 64> proof{};
++  const std::string statement = ReceiptStatement(*braid_, journal);
++  if (!base::HexStringToSpan(signature, proof) ||
++      !crypto::sign::Verify(
++          crypto::sign::ED25519,
++          crypto::keypair::PublicKey::FromEd25519PublicKey(braid_->key),
++          base::as_byte_span(statement), proof)) {
++    braid_->document_receipts.Fail();
++    return Response::ServerError("invalid durable document receipt");
++  }
++  auto end = std::make_unique<DocumentReceiptEnd>();
++  end->run = braid_;
++  end->browser_target = session()->GetAgentHost()->GetId();
++  end->journal = journal;
++  *public_key = base::HexEncodeLower(end->signing_key.ToEd25519PublicKey());
++  ReceiptEnd() = std::move(end);
++  return Response::Success();
++}
++
++void BraidReceiptPipeShutdown(const std::string& browser_target) {
++  auto& end = ReceiptEnd();
++  if (end && end->browser_target == browser_target)
++    end->pipe_shutdown = true;
++}
++
++void BraidReceiptBrowserShutdown() {
++  auto end = std::move(ReceiptEnd());
++  if (!end || !end->pipe_shutdown || !DocumentReceiptsSettled(*end->run))
++    return;
++  const std::string terminal =
++      "browser-shutdown:" + base::NumberToString(base::GetCurrentProcId()) +
++      ":" + ReceiptStatement(*end->run, end->journal);
++  const auto signature = crypto::sign::Sign(
++      crypto::sign::ED25519, end->signing_key, base::as_byte_span(terminal));
++  const std::string line =
++      "BRAID_DOCUMENT_END_V1 " + base::HexEncodeLower(signature) + "\n";
++  std::fputs(line.c_str(), stderr);
++  std::fflush(stderr);
+ }
+ namespace {
+ const int kNavigationLease=0;
+--- a/content/browser/devtools/protocol/browser_handler.h
++++ b/content/browser/devtools/protocol/browser_handler.h
+@@ -48,6 +48,17 @@
+   void Wire(UberDispatcher* dispatcher) override;
+
+   Response Disable() override;
++  Response ReadBraidDocumentReceipts(const std::string& run, std::string* generation,
++                                     std::string* records, bool* opened, bool* settled,
++                                     bool* disposed, bool* failed) override;
++  Response PrepareBraidDocumentReceipt(
++      const std::string& run, int revision, const std::string& inventory,
++      const std::string& digest, const std::string& checkpoint,
++      const std::string& generation, const std::string& receipt_digest,
++      std::string* ticket, std::string* disposition) override;
++  Response ArmBraidDocumentReceiptEnd(const std::string& run, const std::string& ticket,
++                                      const std::string& journal, const std::string& signature,
++                                      std::string* public_key) override;
+
+   Response ExerciseBraidLifecycleUpdate(const std::string&,const std::string&) override;
+   Response ArmBraidReceiverFault(const std::string&,const std::string&) override;
+--- a/content/browser/devtools/protocol_config.json
++++ b/content/browser/devtools/protocol_config.json
+@@ -19,7 +19,7 @@
+             },
+             {
+                 "domain": "Browser",
+-                "include": ["getVersion", "getHistograms", "getHistogram", "getBrowserCommandLine", "grantPermissions", "setDownloadBehavior", "cancelDownload", "resetPermissions", "crash", "crashGpuProcess", "setPermission", "getGlobalPrivacyControl", "setGlobalPrivacyControl", "addMockCamera", "beginBraidInventory", "readBraidInventory", "enableBraidNavigations", "armBraidReceiverFault", "exerciseBraidLifecycleUpdate", "readBraidNavigations", "prepareBraidFence", "verifyBraidDisposal"],
++                "include": ["getVersion", "getHistograms", "getHistogram", "getBrowserCommandLine", "grantPermissions", "setDownloadBehavior", "cancelDownload", "resetPermissions", "crash", "crashGpuProcess", "setPermission", "getGlobalPrivacyControl", "setGlobalPrivacyControl", "addMockCamera", "beginBraidInventory", "readBraidInventory", "enableBraidNavigations", "armBraidReceiverFault", "exerciseBraidLifecycleUpdate", "readBraidNavigations", "prepareBraidFence", "verifyBraidDisposal", "readBraidDocumentReceipts", "prepareBraidDocumentReceipt", "armBraidDocumentReceiptEnd"],
+                 "async": ["grantPermissions", "resetPermissions", "setPermission"]
+             },
+             {
+--- a/third_party/blink/public/devtools_protocol/domains/Audits.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Audits.pdl
+@@ -921,6 +921,14 @@
+     returns
+       string reservation
+
++  # Opt in to a separate native dispatch-return stream for this original only.
++  experimental command reserveBraidReceiptDocument
++    parameters
++      string epoch
++      string frameId
++    returns
++      string reservation
++
+   # Narrow load-producer scope with a conservative JS/port publication veto.
+   # Does not certify document, renderer or browser quiescence.
+   experimental command readBraidLifecycle
+--- a/third_party/blink/public/devtools_protocol/domains/Browser.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Browser.pdl
+@@ -397,6 +397,40 @@
+       string snapshotToken
+       string disposition
+
++  # Bounded ledger of one renderer delegate; never a browser-wide verdict.
++  experimental command readBraidDocumentReceipts
++    parameters
++      string runId
++    returns
++      string generation
++      string records
++      boolean opened
++      boolean settled
++      boolean disposed
++      boolean failed
++
++  experimental command prepareBraidDocumentReceipt
++    parameters
++      string runId
++      integer revision
++      string inventory
++      string digest
++      string checkpoint
++      string generation
++      string receiptDigest
++    returns
++      string snapshotToken
++      string disposition
++
++  experimental command armBraidDocumentReceiptEnd
++    parameters
++      string runId
++      string snapshotToken
++      string journalDigest
++      string signature
++    returns
++      string publicKey
++
+   experimental command verifyBraidDisposal
+     parameters
+       string runId
+--- a/third_party/blink/public/mojom/frame/braid_receiver.mojom
++++ b/third_party/blink/public/mojom/frame/braid_receiver.mojom
+@@ -7,3 +7,15 @@
+   Returned(string network_id, string loader) => (string challenge);
+   Confirm(string generation, string network_id, string loader, string challenge) => (bool accepted);
+ };
++
++// One receiver per explicitly enrolled original document. No page API.
++enum BraidDispatchTarget { kDocument, kElement, kShadowElement };
++enum BraidUntrackedChild { kDedicatedWorker, kSharedWorker, kWorklet };
++interface BraidDocumentReceipt {
++  Open(string epoch, string generation);
++  Produced(uint32 sequence, bool enforced_inline_style);
++  Returned(uint32 sequence, BraidDispatchTarget target);
++  Retire(uint32 produced);
++  UnsupportedChild(BraidUntrackedChild kind);
++  Lost();
++};
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/csp/braid_document_receipts.h
+@@ -0,0 +1,116 @@
++// One ordered native channel for one reserved document. JS cannot submit a
++// return. A dropped PostTask leaves its Produced record in the browser.
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_DOCUMENT_RECEIPTS_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_DOCUMENT_RECEIPTS_H_
++
++#include <cstdint>
++#include <optional>
++#include <utility>
++
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-blink.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++
++namespace blink {
++
++class BraidDocumentReceipts {
++ public:
++  // This document stream cannot accept a child producer. Keep the regular
++  // worker or worklet operation intact, and veto only its original owner.
++  static void RefuseChild(ExecutionContext* owner,
++                          mojom::blink::BraidUntrackedChild kind) {
++    auto* window = DynamicTo<LocalDOMWindow>(owner);
++    if (!window || !window->FixtureLifecycleIngress())
++      return;
++    auto& delegate = static_cast<ExecutionContextCSPDelegate&>(
++        window->GetContentSecurityPolicyDelegate());
++    auto& receipts = delegate.document_receipts;
++    if (!receipts)
++      return;
++    if (!receipts->IsOriginal(window->document()) || receipts->retired_) {
++      receipts->Lost();
++      return;
++    }
++    receipts->pipe_->UnsupportedChild(kind);
++    receipts->failed_ = true;
++  }
++
++  void OpenAtBirth(Document& document, const String& epoch) {
++    if (pipe_.is_bound() || !document.domWindow()) {
++      Lost();
++      return;
++    }
++    generation_ = document.Token();
++    receiver_ = pipe_.BindNewPipeAndPassReceiver();
++    pipe_->Open(epoch, String::FromUtf8(document.Token().ToString()));
++    if (failed_)
++      pipe_->Lost();
++  }
++
++  void DeliverToCommittedBroker(Document& document) {
++    if (!receiver_.is_valid() || !document.domWindow() ||
++        generation_ != document.Token()) {
++      Lost();
++      return;
++    }
++    // DidCommitNavigation resets the frame's broker. An earlier GetInterface
++    // can go to the old document. Messages since birth already use this pipe.
++    document.domWindow()->GetBrowserInterfaceBroker().GetInterface(
++        std::move(receiver_));
++  }
++
++  uint32_t Produce(const Document* document, bool enforced_inline_style) {
++    if (!IsOriginal(document) || retired_ || produced_ == 4096) {
++      Lost();
++      return 0;
++    }
++    pipe_->Produced(++produced_, enforced_inline_style);
++    return produced_;
++  }
++
++  void Returned(const Document* document,
++                uint32_t sequence,
++                mojom::blink::BraidDispatchTarget target) {
++    if (!IsOriginal(document) || retired_) {
++      Lost();
++      return;
++    }
++    pipe_->Returned(sequence, target);
++  }
++
++  void Retire(const Document* document) {
++    if (!IsOriginal(document) || retired_) {
++      Lost();
++      return;
++    }
++    retired_ = true;
++    pipe_->Retire(produced_);
++    // Keep the channel until actual destruction. An original delegate that
++    // publishes again after retirement sends Lost on the same ordered pipe.
++  }
++
++  void Lost() {
++    if (!failed_ && pipe_.is_bound())
++      pipe_->Lost();
++    failed_ = true;
++  }
++
++ private:
++  bool IsOriginal(const Document* document) const {
++    return !failed_ && pipe_.is_bound() && document &&
++           generation_ == document->Token();
++  }
++  mojo::Remote<mojom::blink::BraidDocumentReceipt> pipe_;
++  mojo::PendingReceiver<mojom::blink::BraidDocumentReceipt> receiver_;
++  std::optional<DocumentToken> generation_;
++  uint32_t produced_ = 0;
++  bool failed_ = false;
++  bool retired_ = false;
++};
++
++}  // namespace blink
++#endif
+--- a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc
++++ b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_security_policy_violation_event_disposition.h"
+
+ #include "services/network/public/cpp/web_sandbox_flags.h"
+ #include "services/network/public/mojom/web_sandbox_flags.mojom-blink.h"
+@@ -178,13 +180,21 @@
+     const SecurityPolicyViolationEventInit& violation_data,
+     Element* element) {
+   auto credit = fixture_probe_ ? fixture_probe_->Root() : std::nullopt;
+-  Document* const original = credit ? GetDocument() : nullptr;
++  Document* const original = credit || document_receipts ? GetDocument() : nullptr;
++  uint32_t sequence = 0;
++  if (document_receipts) {
++    const bool enforced_inline_style = violation_data.effectiveDirective() == "style-src-elem" &&
++        violation_data.violatedDirective() == "style-src-elem" && violation_data.blockedURI() == "inline" &&
++        violation_data.disposition().AsEnum() == V8SecurityPolicyViolationEventDisposition::Enum::kEnforce;
++    sequence = document_receipts->Produce(original, enforced_inline_style);
++  }
+   execution_context_->GetTaskRunner(TaskType::kNetworking)
+       ->PostTask(
+           FROM_HERE,
+           blink::BindOnce(&ExecutionContextCSPDelegate::DispatchViolationEventInternal,
+                    WrapPersistent(this), WrapPersistent(&violation_data),
+-                   WrapPersistent(element), std::move(credit), WrapWeakPersistent(original), original != nullptr, fixture_check_));
++                   WrapPersistent(element), std::move(credit), WrapWeakPersistent(original),
++                   original != nullptr, fixture_check_, document_receipts, sequence));
+ }
+
+ void ExecutionContextCSPDelegate::PostViolationReport(
+@@ -308,7 +318,8 @@
+ void ExecutionContextCSPDelegate::DispatchViolationEventInternal(
+     const SecurityPolicyViolationEventInit* violation_data,
+     Element* element, std::optional<braid::probe::Scope::Credit> credit,
+-    Document* original, bool had_document, CspFixtureAttempt::Check check) {
++    Document* original, bool had_document, CspFixtureAttempt::Check check,
++    std::shared_ptr<BraidDocumentReceipts> receipts, uint32_t sequence) {
+   // Worklets don't support Events in general.
+   if (execution_context_->IsWorkletGlobalScope())
+     return;
+@@ -328,14 +339,27 @@
+   DCHECK(event.bubbles());
+
+   auto dispatch = [&](EventTarget& receiver) {
+-    if (!credit || !check || execution_context_->IsContextDestroyed() ||
++    if ((!sequence && (!credit || !check)) || execution_context_->IsContextDestroyed() ||
+         ((had_document && !original) || GetDocument() != original)) {
+       receiver.DispatchEvent(event);  // Do not suppress normal browser behavior.
+       return;  // Unconfirmed fixture credits fail on destruction.
+     }
+     CspFixtureAttempt attempt(event, receiver, check);
++    using Target = mojom::blink::BraidDispatchTarget;
++    Target target = Target::kDocument;
++    if (sequence && &receiver != original)
++      target = element && element->IsInShadowTree() ? Target::kShadowElement : Target::kElement;
+     receiver.DispatchEvent(event);
+-    if (attempt.matched()) credit->Completed();
++    if (credit && attempt.matched()) credit->Completed();
++    if (sequence) {
++      // AtPhase compares the actual native event and dispatch node, before
++      // DOM listener retargeting. Recheck after user code (which can navigate).
++      if (attempt.observed_once() && event.isTrusted() && GetDocument() == original &&
++          !execution_context_->IsContextDestroyed())
++        receipts->Returned(original, sequence, target);
++      else
++        receipts->Lost();
++    }
+   };
+   if (auto* document = GetDocument()) {
+     if (element && element->isConnected() && element->GetDocument() == document)
+--- a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h
++++ b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h
+@@ -10,6 +10,7 @@
+ #include "third_party/blink/renderer/core/frame/csp/phase_probe.h"
+
+ namespace blink {
++class BraidDocumentReceipts;
+
+ class Document;
+ class ExecutionContext;
+@@ -27,8 +28,9 @@
+     fixture_check_ = std::move(check);
+   }
+   std::shared_ptr<struct FixtureAsyncWork> fixture_async;
+-  bool HasFixtureProbe() const { return !!fixture_probe_; }
++  bool HasFixtureProbe() const { return fixture_probe_ || document_receipts; }
+   void Trace(Visitor*) const override;
++  std::shared_ptr<BraidDocumentReceipts> document_receipts;
+
+   // ContentSecurityPolicyDelegate overrides:
+   const SecurityOrigin* GetSecurityOrigin() override;
+@@ -64,7 +66,8 @@
+   Document* GetDocument();
+   void DispatchViolationEventInternal(const SecurityPolicyViolationEventInit*,
+                                       Element*, std::optional<braid::probe::Scope::Credit>, Document*, bool,
+-                                      CspFixtureAttempt::Check);
++                                      CspFixtureAttempt::Check,
++                                      std::shared_ptr<BraidDocumentReceipts>, uint32_t);
+   std::shared_ptr<braid::probe::Scope> fixture_probe_;
+   CspFixtureAttempt::Check fixture_check_;
+
+--- a/third_party/blink/renderer/core/frame/csp/phase_probe.h
++++ b/third_party/blink/renderer/core/frame/csp/phase_probe.h
+@@ -23,18 +23,19 @@
+   static void AtPhase(const Event& event, const EventTarget& receiver) {
+     auto* a = active_;
+     if (!a || &event != a->event_ || &receiver != a->receiver_) return;
+-    if (a->visited_) { a->matched_ = false; return; }
++    if (a->visited_) { a->duplicate_ = true; a->matched_ = false; return; }
+     a->visited_ = true;
+-    a->matched_ = a->check_.Run(event);
++    a->matched_ = a->check_ && a->check_.Run(event);
+   }
+   bool matched() const { return matched_; }
++  bool observed_once() const { return visited_ && !duplicate_; }
+  private:
+   inline static thread_local CspFixtureAttempt* active_ = nullptr;
+   CspFixtureAttempt* const previous_;
+   const Event* const event_;
+   const EventTarget* const receiver_;
+   const Check check_;
+-  bool visited_ = false, matched_ = false;
++  bool visited_ = false, matched_ = false, duplicate_ = false;
+ };
+ }  // namespace blink
+ #endif
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -89,6 +89,8 @@
+ #include "third_party/blink/renderer/core/frame/crash_report_context.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/csp/fixture_lifecycle_ingress.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ #include "third_party/blink/renderer/core/frame/document_policy_violation_report_body.h"
+ #include "third_party/blink/renderer/core/frame/dom_viewport.h"
+ #include "third_party/blink/renderer/core/frame/dom_visual_viewport.h"
+@@ -271,6 +273,9 @@
+
+ void LocalDOMWindow::ClearForReuse() {
+   if (fixture_lifecycle_ingress_) {
++    if (auto receipts = static_cast<ExecutionContextCSPDelegate&>(
++            GetContentSecurityPolicyDelegate()).document_receipts)
++      receipts->Lost();
+     fixture_lifecycle_ingress_->Refuse(
+         braid::probe::LifecycleIngress::Failure::kWindowReuse);
+   }
+@@ -310,6 +315,9 @@
+
+ void LocalDOMWindow::ResetWindowAgent(WindowAgent* agent) {
+   if (fixture_lifecycle_ingress_) {
++    if (auto receipts = static_cast<ExecutionContextCSPDelegate&>(
++            GetContentSecurityPolicyDelegate()).document_receipts)
++      receipts->Lost();
+     fixture_lifecycle_ingress_->Refuse(
+         braid::probe::LifecycleIngress::Failure::kWindowReuse);
+   }
+@@ -1182,6 +1190,9 @@
+   DisconnectFromFrame();
+   if (fixture_lifecycle_ingress_) {
+     fixture_lifecycle_ingress_->Detach(document()->Token().ToString());
++    if (auto receipts = static_cast<ExecutionContextCSPDelegate&>(
++            GetContentSecurityPolicyDelegate()).document_receipts)
++      receipts->Retire(document());
+   }
+ }
+
+--- a/third_party/blink/renderer/core/inspector/inspector_audits_agent.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_audits_agent.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/inspector/inspector_audits_agent.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
+
+ #include "base/functional/bind.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -104,6 +105,7 @@
+       enabled_(&agent_state_, false),
+       pending_epoch_(&agent_state_, String()),
+       pending_frame_(&agent_state_, String()),
++      pending_document_receipts_(&agent_state_, false),
+       network_agent_(network_agent),
+       inspected_frames_(inspected_frames),
+       web_autofill_client_(web_autofill_client) {
+@@ -237,6 +239,14 @@
+   return enable();
+ }
+
++protocol::Response InspectorAuditsAgent::reserveBraidReceiptDocument(
++    const String& epoch, const String& frame_id, String* reservation) {
++  auto response = reserveBraidDocument(epoch, frame_id, reservation);
++  if (response.IsSuccess())
++    pending_document_receipts_.Set(true);
++  return response;
++}
++
+ void InspectorAuditsAgent::WillCreateBraidDocument(LocalFrame* frame, ExecutionContext* context, const KURL& url) {
+   if (frame != braid_reserved_frame_.Get()) {
+     if (pending_epoch_.Get().empty() || IdentifiersFactory::FrameId(frame) != pending_frame_.Get()) return;
+@@ -259,6 +269,10 @@
+   if(window&&braid_epoch_=="00000000000000000000000000000000")window->BeginFixtureLifecycleIngress();
+   fixture_ingress_=window?window->BeginFixtureLifecycleIngress():nullptr;
+   if(!fixture_ingress_){braid_refused_=true;return;}
++  if (pending_document_receipts_.Get()) {
++    pending_document_receipts_.Clear();
++    delegate.document_receipts = std::make_shared<BraidDocumentReceipts>();
++  }
+   braid_creating_=true; BindBraidDocumentCheck(delegate);
+   load_producer_=std::nullopt;
+   auto load=braid_scope_->Root();
+@@ -269,9 +283,17 @@
+
+ void InspectorAuditsAgent::DidCreateBraidDocument(LocalFrame* frame, Document* doc) {
+   if(frame != braid_reserved_frame_.Get() || braid_refused_) return;
+-  if(!braid_creating_ || !doc || doc->IsPrerendering() || !doc->IsHTMLDocument() || !braid_dispatch_->empty()) {braid_refused_=true;return;}
++  if(!braid_creating_ || !doc || doc->IsPrerendering() || !braid_dispatch_->empty()) {braid_refused_=true;return;}
+   auto* win=doc->domWindow();if(!win||!fixture_ingress_||fixture_ingress_->failure()!=braid::probe::LifecycleIngress::Failure::kNone||fixture_ingress_->original()!=doc->Token().ToString()){braid_refused_=true;return;}
+-  auto& delegate=static_cast<ExecutionContextCSPDelegate&>(win->GetContentSecurityPolicyDelegate());auto work=std::make_shared<FixtureAsyncWork>();work->eligible_original=doc->Token().ToString();work->ingress=fixture_ingress_;delegate.fixture_async=work;
++  auto& delegate=static_cast<ExecutionContextCSPDelegate&>(win->GetContentSecurityPolicyDelegate());
++  if (!doc->IsHTMLDocument() &&
++      !(delegate.document_receipts && (doc->IsXHTMLDocument() || doc->IsSVGDocument()))) {
++    braid_refused_ = true;
++    return;
++  }
++  if (delegate.document_receipts)
++    delegate.document_receipts->OpenAtBirth(*doc, braid_epoch_);
++  auto work=std::make_shared<FixtureAsyncWork>();work->eligible_original=doc->Token().ToString();work->ingress=fixture_ingress_;delegate.fixture_async=work;
+   braid_creating_=false; braid_document_=doc;
+ }
+
+@@ -303,6 +325,8 @@
+   return readBraidZero(epoch, generation, producer);
+ }
+ protocol::Response InspectorAuditsAgent::readBraidZero(const String& epoch,String* generation,String* producer) {
++  if (receipt_stream_only_)
++    return protocol::Response::ServerError("document receipt stream is not a zero producer proof");
+   auto* doc=braid_document_.Get();auto* frame=braid_reserved_frame_.Get();
+   if(braid_refused_ || epoch!=braid_epoch_ || !braid_scope_ || !doc || !frame || frame->GetDocument()!=doc ||
+      !inspected_frames_->Contains(frame) || !doc->domWindow() || doc->domWindow()->IsContextDestroyed() ||
+@@ -351,6 +375,11 @@
+ void InspectorAuditsAgent::BindBraidDocumentCheck(ExecutionContextCSPDelegate& delegate) {
+   braid_scope_ = std::make_shared<braid::probe::Scope>();
+   braid_dispatch_ = std::make_shared<String>();
++  if (delegate.document_receipts) {
++    // Keep the old one-event worker-src predicate and its API separate.
++    receipt_stream_only_ = true;
++    return;
++  }
+   delegate.SetFixtureProbe(braid_scope_, base::BindRepeating([](std::shared_ptr<String> id, const Event& e) {
+     const auto& v = static_cast<const SecurityPolicyViolationEvent&>(e);
+     if (!id->empty() || !e.isTrusted() || e.eventPhase() != Event::PhaseType::kCapturingPhase ||
+@@ -364,6 +393,8 @@
+ }
+
+ protocol::Response InspectorAuditsAgent::readBraidDispatch(const String& epoch, String* generation, String* dispatch) {
++  if (receipt_stream_only_)
++    return protocol::Response::ServerError("document receipt belongs to the original browser receiver");
+   auto* frame = braid_reserved_frame_ ? braid_reserved_frame_.Get() : inspected_frames_->Root();
+   auto* doc = braid_document_.Get();
+   if (braid_refused_ || !braid_scope_ || braid_epoch_ != epoch || !doc || !frame ||
+--- a/third_party/blink/renderer/core/inspector/inspector_audits_agent.h
++++ b/third_party/blink/renderer/core/inspector/inspector_audits_agent.h
+@@ -51,6 +51,7 @@
+   protocol::Response armBraidWorker(const String&, String*) override;
+   protocol::Response readBraidWorker(const String&, bool, String*, String*, bool*) override;
+   protocol::Response reserveBraidDocument(const String&, const String&, String*) override;
++  protocol::Response reserveBraidReceiptDocument(const String&, const String&, String*) override;
+   void WillCreateBraidDocument(LocalFrame*, ExecutionContext*, const KURL&);
+   void DidCreateBraidDocument(LocalFrame*, Document*);
+   protocol::Response readBraidBoundedLoad(const String&,
+@@ -82,6 +83,7 @@
+   void BindBraidDocumentCheck(ExecutionContextCSPDelegate&);
+   WeakMember<LocalFrame> braid_reserved_frame_;
+   bool braid_creating_ = false;
++  bool receipt_stream_only_ = false;
+   std::optional<braid::probe::Scope::Credit> load_producer_;
+   String load_identity_;
+   bool load_returned_ = false;
+@@ -96,6 +98,7 @@
+   InspectorAgentState::Boolean enabled_;
+   InspectorAgentState::String pending_epoch_;
+   InspectorAgentState::String pending_frame_;
++  InspectorAgentState::Boolean pending_document_receipts_;
+   Member<InspectorNetworkAgent> network_agent_;
+   Member<InspectedFrames> inspected_frames_;
+   const raw_ptr<WebAutofillClient, UnprotectedInRelease | DanglingUntriaged>
+--- a/third_party/blink/renderer/core/loader/document_loader.cc
++++ b/third_party/blink/renderer/core/loader/document_loader.cc
+@@ -28,6 +28,8 @@
+  */
+
+ #include "third_party/blink/renderer/core/loader/document_loader.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+
+ #include <algorithm>
+ #include <memory>
+@@ -3406,7 +3408,14 @@
+           history_item_.Get(), LoadTypeToCommitType(load_type_),
+           previous_window != frame_->DomWindow(),
+           security_init.PermissionsPolicyHeader(),
+-          document_policy_.feature_state);
++           document_policy_.feature_state);
++      if (auto* window = document->domWindow();
++          window && window == frame_->DomWindow() && window->FixtureLifecycleIngress()) {
++        auto& delegate = static_cast<ExecutionContextCSPDelegate&>(
++            window->GetContentSecurityPolicyDelegate());
++        if (delegate.document_receipts)
++          delegate.document_receipts->DeliverToCommittedBroker(*document);
++      }
+     }
+     // TODO(dgozman): make DidCreateScriptContext notification call currently
+     // triggered by installing new document happen here, after commit.
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/workers/dedicated_worker.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
+
+ #include <optional>
+ #include <utility>
+@@ -336,6 +337,8 @@
+
+   // Browser startup is already outstanding by the time WorkerThread::Start
+   // runs. Reserve on the creator's sequence before sending the host request.
++  BraidDocumentReceipts::RefuseChild(GetExecutionContext(),
++      mojom::blink::BraidUntrackedChild::kDedicatedWorker);
+   if (options_->type() == V8WorkerType::Enum::kClassic) {
+     fixture_csp_producer_ = ReserveFixtureClassicDedicatedWorker();
+   } else {
+--- a/third_party/blink/renderer/core/workers/shared_worker.cc
++++ b/third_party/blink/renderer/core/workers/shared_worker.cc
+@@ -30,6 +30,7 @@
+  */
+
+ #include "third_party/blink/renderer/core/workers/shared_worker.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
+
+ #include <optional>
+
+@@ -245,6 +246,8 @@
+
+   // A connection can reuse a worker in another renderer. No local receipt
+   // can attest for that lifetime.
++  BraidDocumentReceipts::RefuseChild(window,
++      mojom::blink::BraidUntrackedChild::kSharedWorker);
+   RefuseFixtureWorker(
+       braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorker);
+   SharedWorkerClientHolder::From(*window)->Connect(
+--- a/third_party/blink/renderer/core/workers/worklet.cc
++++ b/third_party/blink/renderer/core/workers/worklet.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/workers/worklet.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
+
+ #include <optional>
+
+@@ -88,6 +89,8 @@
+   }
+
+   // Refuse before posting work, including main-thread worklets.
++  BraidDocumentReceipts::RefuseChild(GetExecutionContext(),
++      mojom::blink::BraidUntrackedChild::kWorklet);
+   RefuseFixtureWorker(
+       braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorklet);
+   WorkletPendingTasks* pending_tasks =

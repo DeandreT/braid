@@ -8,14 +8,19 @@ import { createRequire } from "node:module";
 import { resolve, join } from "node:path";
 
 export const origin = "http://braid.invalid";
-export async function launchFixture() {
+export async function launchFixture({
+  producerJournal = false,
+  localResponseServer = false,
+} = {}) {
   const {
     BRAID_CHROME,
     BRAID_DRIVER,
     BRAID_CHROME_SHA256,
     BRAID_BUNDLE_SHA256,
   } = process.env;
-  // A fresh namespace has only its (down) loopback interface. Do not enable it.
+  // Intercepted controls require loopback down. The response-reader control
+  // requires a separately admitted loopback-only namespace for real HTTP.
+  assert.ok(!localResponseServer || producerJournal);
   const interfaces = (await readFile("/proc/net/dev", "utf8"))
     .trim()
     .split("\n")
@@ -29,7 +34,7 @@ export async function launchFixture() {
       encoding: "utf8",
     }),
   );
-  assert.equal(lo.flags.includes("UP"), false);
+  assert.equal(lo.flags.includes("UP"), localResponseServer);
   for (const [path, pin] of [
     [BRAID_CHROME, BRAID_CHROME_SHA256],
     [join(BRAID_DRIVER, "lib/coreBundle.js"), BRAID_BUNDLE_SHA256],
@@ -39,8 +44,20 @@ export async function launchFixture() {
     for await (const chunk of createReadStream(path)) hash.update(chunk);
     assert.equal(hash.digest("hex"), pin);
   }
-  const { chromium } = createRequire(import.meta.url)(resolve(BRAID_DRIVER));
-  const browser = await chromium.launch({
+  const require = createRequire(import.meta.url);
+  const driver = resolve(BRAID_DRIVER);
+  assert.equal(require(join(driver, "package.json")).version, "1.64.0");
+  const core = require(driver);
+  if (producerJournal) {
+    const bundle = require(join(driver, "lib/coreBundle.js"));
+    assert.equal(
+      core,
+      bundle.inprocess.playwright,
+      "driver entry and measured bundle differ",
+    );
+    assert.equal(typeof bundle.utils.BraidDocumentEndReader, "function");
+  }
+  const browser = await core.chromium.launch({
     executablePath: resolve(BRAID_CHROME),
     chromiumSandbox: true,
     headless: true,
@@ -49,9 +66,21 @@ export async function launchFixture() {
       HOME: process.env.HOME,
       TMPDIR: process.env.TMPDIR,
       PATH: "/usr/bin",
+      ...(producerJournal ? { BRAID_CSP_PRODUCER_JOURNAL: "1" } : {}),
     },
   });
-  assert.equal(browser.version(), "157.0.8090.0");
+  try {
+    if (producerJournal)
+      assert.equal(
+        browser._connection,
+        core._connection,
+        "browser launched by a different driver",
+      );
+    assert.equal(browser.version(), "157.0.8090.0");
+  } catch (error) {
+    await browser.close();
+    throw error;
+  }
   return browser;
 }
 export async function openFixture(browser) {

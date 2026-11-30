@@ -1,0 +1,1825 @@
+--- a/content/browser/browser_main_runner_impl.cc
++++ b/content/browser/browser_main_runner_impl.cc
+@@ -5,6 +5,7 @@
+ #include "content/browser/browser_main_runner_impl.h"
+ #include "content/browser/devtools/protocol/braid_ordinary_close.h"
+ #include "content/browser/devtools/protocol/braid_receiver.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+
+ #include <memory>
+
+@@ -186,6 +187,7 @@
+     is_shutdown_ = true;
+     protocol::BraidOrdinaryBrowserCleanupComplete();
+     protocol::BraidReceiptBrowserShutdown();
++    protocol::BraidProducerBrowserShutdown();
+   }
+ }
+
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -837,6 +837,9 @@
+     "devtools/protocol/background_service_handler.h",
+     "devtools/protocol/braid_ordinary_close.cc",
+     "devtools/protocol/braid_ordinary_close.h",
++    "devtools/protocol/braid_producer_api.cc",
++    "devtools/protocol/braid_producer_api.h",
++    "devtools/protocol/braid_producer_journal.h",
+     "devtools/protocol/browser_handler.cc",
+     "devtools/protocol/browser_handler.h",
+     "devtools/protocol/debugger_handler.cc",
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_producer_api.cc
+@@ -0,0 +1,408 @@
++#include "content/browser/devtools/protocol/braid_producer_api.h"
++
++#include <array>
++#include <cstdio>
++#include <map>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/no_destructor.h"
++#include "base/process/process_handle.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/unguessable_token.h"
++#include "content/browser/devtools/devtools_manager.h"
++#include "content/browser/devtools/devtools_pipe_handler.h"
++#include "content/browser/devtools/devtools_session.h"
++#include "content/browser/devtools/protocol/braid_ordinary_close.h"
++#include "content/browser/devtools/protocol/braid_producer_journal.h"
++#include "content/browser/devtools/protocol/browser_handler.h"
++#include "content/browser/renderer_host/frame_tree_node.h"
++#include "content/browser/renderer_host/navigation_request.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_manager_delegate.h"
++#include "content/public/browser/web_contents.h"
++#include "crypto/hash.h"
++#include "crypto/keypair.h"
++#include "crypto/sign.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom.h"
++
++namespace content::protocol {
++namespace {
++
++using Id = BraidProducerJournal::Id;
++
++struct BrowserJournal {
++  BraidProducerJournal journal;
++  // Only compare addresses of currently live contexts. Tombstones in the
++  // journal have monotonic IDs; allocator reuse cannot resurrect a context.
++  std::map<BrowserContext*, Id> live_contexts;
++  std::array<uint8_t, 32> driver_key{};
++  std::optional<crypto::keypair::PrivateKey> key;
++  std::string run, epoch, previous = "-";
++  bool armed = false;
++
++  Id Context(BrowserContext* ctx) const {
++    const auto it = live_contexts.find(ctx);
++    return it == live_contexts.end() ? 0 : it->second;
++  }
++  std::string Sign(const std::string& message) const {
++    return base::HexEncodeLower(crypto::sign::Sign(
++        crypto::sign::ED25519, *key, base::as_byte_span(message)));
++  }
++};
++
++BrowserJournal& State() {
++  static base::NoDestructor<BrowserJournal> state;
++  return *state;
++}
++
++bool Hex(std::string_view text, size_t length) {
++  return text.size() == length &&
++         text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
++}
++
++std::string Digest(const std::string& bytes) {
++  return base::HexEncodeLower(crypto::hash::Sha256(bytes));
++}
++
++class ProducerReceiver final : public blink::mojom::BraidProducerStream {
++ public:
++  explicit ProducerReceiver(std::string token) : token_(std::move(token)) {}
++  ~ProducerReceiver() override { State().journal.Disconnect(token_); }
++  void Open(const std::string& token) override {
++    State().journal.Open(token_, token);
++  }
++  void ChildRequested(const std::string& token) override {
++    State().journal.ChildRequested(token_, token);
++  }
++  void MessageSent(const std::string& id, const std::string& target) override {
++    State().journal.MessageSent(token_, id, target);
++  }
++  void MessageReturned(const std::string& id) override {
++    State().journal.MessageReturned(token_, id);
++  }
++  void Resource(uint64_t id, const std::string& phase) override {
++    State().journal.Resource(token_, id, phase);
++  }
++  void Refuse(const std::string& reason) override {
++    State().journal.RefuseFrom(token_, reason);
++  }
++  void Produced(uint32_t seq,
++                const std::string& kind,
++                uint32_t handoff) override {
++    State().journal.Produced(token_, seq, kind, handoff);
++  }
++  void Returned(uint32_t seq, const std::string& recipient) override {
++    State().journal.Returned(token_, seq, recipient);
++  }
++  void Received(uint32_t id, bool report_only) override {
++    State().journal.Received(token_, id, report_only);
++  }
++  void Retire(uint32_t count) override {
++    State().journal.Retire(token_, count);
++  }
++  void Lost() override {
++    State().journal.RefuseFrom(token_, "original-stream-lost");
++  }
++
++ private:
++  const std::string token_;
++};
++
++}  // namespace
++
++bool BraidProducerEnabled() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "braid-csp-producer-journal");
++}
++
++void BraidProducerContextLifetime(BrowserContext* ctx, bool birth) {
++  if (!BraidProducerEnabled())
++    return;
++  auto& state = State();
++  if (birth) {
++    if (!ctx || state.live_contexts.contains(ctx)) {
++      state.journal.Fail("duplicate-context-address");
++      return;
++    }
++    auto id = state.journal.ContextBorn(!state.run.empty());
++    if (id)
++      state.live_contexts.emplace(ctx, id);
++  } else {
++    state.journal.ContextGone(state.Context(ctx));
++    state.live_contexts.erase(ctx);
++  }
++}
++
++void BraidProducerHostBirth(BrowserContext* ctx,
++                            std::string_view kind,
++                            const std::string& token,
++                            const std::string& parent) {
++  if (BraidProducerEnabled())
++    State().journal.HostBorn(State().Context(ctx), kind, token, parent);
++}
++void BraidProducerHostDeath(BrowserContext* ctx,
++                            std::string_view kind,
++                            const std::string& token) {
++  if (BraidProducerEnabled())
++    State().journal.HostGone(State().Context(ctx), kind, token);
++}
++void BraidProducerRefuse(BrowserContext*, std::string_view reason) {
++  if (BraidProducerEnabled())
++    State().journal.Fail(reason);
++}
++
++void BindBraidProducerStream(
++    BrowserContext* ctx,
++    std::string_view kind,
++    const std::string& token,
++    mojo::PendingReceiver<blink::mojom::BraidProducerStream> pipe) {
++  if (!BraidProducerEnabled() ||
++      !State().journal.Bind(State().Context(ctx), kind, token))
++    return;
++  mojo::MakeSelfOwnedReceiver(std::make_unique<ProducerReceiver>(token),
++                              std::move(pipe));
++}
++
++uint32_t BraidBrowserCspSend(RenderFrameHostImpl& frame, bool report_only) {
++  if (!BraidProducerEnabled())
++    return 0;
++  auto& state = State();
++  return state.journal.BrowserSend(
++      state.Context(frame.GetBrowserContext()),
++      frame.GetDocumentTokenIgnoringSafetyRestrictions().ToString(),
++      report_only);
++}
++
++void BraidProducerNavigationStart(NavigationRequest& request) {
++  if (!BraidProducerEnabled())
++    return;
++  auto* frame = request.frame_tree_node()->current_frame_host();
++  State().journal.NavigationStart(
++      request.GetNavigationId(),
++      frame->GetDocumentTokenIgnoringSafetyRestrictions().ToString());
++}
++
++void BraidProducerNavigationCommit(NavigationRequest& request) {
++  if (!BraidProducerEnabled())
++    return;
++  auto* frame = request.GetRenderFrameHost();
++  State().journal.NavigationEnd(
++      request.GetNavigationId(),
++      frame->GetDocumentTokenIgnoringSafetyRestrictions().ToString());
++}
++
++void BraidProducerNavigationDestroyed(NavigationRequest& request) {
++  if (!BraidProducerEnabled())
++    return;
++  auto& log = State().journal;
++  const auto id = request.GetNavigationId();
++  if (!log.NavigationPending(id))
++    return;
++  // Destruction on its own is not an acknowledgment. Accept only an actual
++  // failed/canceled browser navigation; its already-issued CSP sends remain
++  // outstanding independently until the original renderer returns.
++  if (request.GetNetErrorCode() != net::OK)
++    log.NavigationEnd(id, "canceled");
++  else
++    log.Fail("navigation-destroyed-without-result");
++}
++
++Response BrowserHandler::BeginBraidProducerJournal(
++    const std::string& epoch,
++    const std::string& public_key,
++    std::string* run,
++    std::string* browser_key) {
++  if (!BraidProducerEnabled() || !braid_browser_session_ || braid_ ||
++      !DevToolsPipeHandler::GetForBraidRoot(*session()) || !Hex(epoch, 32) ||
++      !Hex(public_key, 64))
++    return Response::ServerError("original producer journal root required");
++  auto& state = State();
++  auto* manager = DevToolsManager::GetInstance()->delegate();
++  if (!manager || !manager->GetBrowserContexts().empty() ||
++      !state.run.empty() || state.journal.failed() ||
++      state.journal.has_origins() ||
++      !base::HexStringToSpan(public_key, state.driver_key))
++    return Response::ServerError("producer enrollment too late");
++  state.epoch = epoch;
++  *run = braid_producer_run_ = state.run =
++      base::UnguessableToken::Create().ToString();
++  state.key.emplace(crypto::keypair::PrivateKey::GenerateEd25519());
++  *browser_key = base::HexEncodeLower(state.key->ToEd25519PublicKey());
++  return Response::Success();
++}
++
++Response BrowserHandler::EnrollBraidProducerContext(const std::string& run,
++                                                    const std::string& id,
++                                                    const std::string& scope,
++                                                    int* context) {
++  if (run.empty() || run != braid_producer_run_ || id.empty())
++    return Response::ServerError("unknown producer journal root");
++  BrowserContext* ctx = nullptr;
++  auto found = FindBrowserContext(id, &ctx);
++  if (!found.IsSuccess())
++    return found;
++  auto& state = State();
++  using Enrollment = BraidProducerJournal::Enrollment;
++  if (scope != "complete-cutoff" && scope != "native-csp-observations")
++    return Response::ServerError("unknown producer enrollment scope");
++  const auto enrollment = scope == "complete-cutoff"
++                              ? Enrollment::kCompleteCutoff
++                              : Enrollment::kNativeCspObservations;
++  if (!ctx->IsOffTheRecord() ||
++      !state.journal.Enroll(state.Context(ctx), enrollment))
++    return Response::ServerError("context not enrolled before first producer");
++  *context = static_cast<int>(state.Context(ctx));
++  return Response::Success();
++}
++
++Response BrowserHandler::ReadBraidProducerJournal(const std::string& run,
++                                                  int* sequence,
++                                                  std::string* rows,
++                                                  std::string* reason,
++                                                  bool* ready,
++                                                  std::string* proof) {
++  if (run.empty() || run != braid_producer_run_)
++    return Response::ServerError("unknown producer journal root");
++  const auto& log = State().journal;
++  *sequence = static_cast<int>(log.sequence());
++  *rows = log.rows();
++  *reason = log.failure();
++  *ready = log.ReadyContext();
++  *proof =
++      State().Sign("braid-producer-head-v1:" + run + ":" + State().epoch + ":" +
++                   base::NumberToString(*sequence) + ":" + Digest(*rows) + ":" +
++                   *reason + ":" + (*ready ? "1" : "0"));
++  return Response::Success();
++}
++
++Response BrowserHandler::IdentifyBraidProducerFrame(
++    const std::string& run,
++    int context,
++    const std::string& target_id,
++    const std::string& frame_id,
++    std::string* generation,
++    std::string* proof) {
++  if (run.empty() || run != braid_producer_run_ || context <= 0)
++    return Response::ServerError("unknown producer journal root");
++  auto target = DevToolsAgentHost::GetForId(target_id);
++  auto* contents = target ? target->GetWebContents() : nullptr;
++  auto& state = State();
++  if (!contents ||
++      state.Context(contents->GetBrowserContext()) != static_cast<Id>(context))
++    return Response::ServerError("foreign producer page");
++  auto* main =
++      static_cast<RenderFrameHostImpl*>(contents->GetPrimaryMainFrame());
++  if (!main)
++    return Response::ServerError("missing producer page");
++  main->ForEachRenderFrameHostImpl([&](RenderFrameHostImpl* frame) {
++    if (frame->IsActive() &&
++        frame->GetDevToolsFrameToken().ToString() == frame_id)
++      *generation = frame->GetDocumentToken().ToString();
++  });
++  if (!state.journal.IsLiveFrame(context, *generation))
++    return Response::ServerError("original frame generation unavailable");
++  *proof = state.Sign("braid-producer-frame-v1:" + run + ":" + state.epoch +
++                      ":" + base::NumberToString(context) + ":" + target_id +
++                      ":" + frame_id + ":" + *generation);
++  return Response::Success();
++}
++
++Response BrowserHandler::CheckpointBraidProducerJournal(
++    const std::string& run,
++    const std::string& phase,
++    int context,
++    int sequence,
++    const std::string& digest,
++    const std::string& previous,
++    const std::string& signature,
++    std::string* ticket,
++    std::string* proof) {
++  if (run.empty() || run != braid_producer_run_ ||
++      session()->GetRootSession() != session())
++    return Response::ServerError("unknown producer journal root");
++  auto& state = State();
++  auto& log = state.journal;
++  if (state.armed)
++    return Response::ServerError("producer journal unavailable");
++  const auto message =
++      "braid-producer-checkpoint-v1:" + run + ":" + state.epoch + ":" + phase +
++      ":" + base::NumberToString(context) + ":" +
++      base::NumberToString(sequence) + ":" + digest + ":" + previous;
++  std::array<uint8_t, 64> bytes{};
++  if (context < 0 || sequence != static_cast<int>(log.sequence()) ||
++      digest != Digest(log.rows()) || previous != state.previous ||
++      !Hex(signature, 128) || !base::HexStringToSpan(signature, bytes) ||
++      !crypto::sign::Verify(
++          crypto::sign::ED25519,
++          crypto::keypair::PublicKey::FromEd25519PublicKey(state.driver_key),
++          base::as_byte_span(message), bytes)) {
++    log.Fail("invalid-durable-prefix");
++    return Response::ServerError("invalid durable producer checkpoint");
++  }
++  if (log.failed())
++    return Response::ServerError("producer refused: " + log.failure());
++  if (phase == "prepare-context" && context) {
++    log.PrepareContext(context);
++  } else if (phase == "verify-context" && context) {
++    log.VerifyContext(context);
++  } else if (phase == "prepare-browser" && context == 0) {
++    // The durable, signed head already names the denied enrollment. Return
++    // that decision without appending another row or arming the close owner.
++    if (auto reason = log.CutoffRefusal(); !reason.empty())
++      return Response::ServerError("producer refused: " + std::string(reason));
++    if (log.PrepareEnd() &&
++        !ArmBraidOrdinaryClose(*session(), BraidCloseOwner::kProducerJournal))
++      log.Fail("ordinary-root-close-unavailable");
++  } else {
++    log.Fail("unknown-checkpoint-scope");
++  }
++  if (log.failed())
++    return Response::ServerError(log.failure());
++  *ticket = state.previous = base::UnguessableToken::Create().ToString();
++  log.Checkpoint(context, *ticket, Digest(signature));
++  if (log.failed())
++    return Response::ServerError(log.failure());
++  *proof = state.Sign(message + ":" + *ticket);
++  state.armed = phase == "prepare-browser";
++  return Response::Success();
++}
++
++void BraidProducerBrowserShutdown() {
++  if (!BraidProducerEnabled())
++    return;
++  auto& state = State();
++  if (!state.armed ||
++      !ConsumeBraidOrdinaryCloseAfterCleanup(
++          BraidCloseOwner::kProducerJournal) ||
++      !state.journal.Terminal())
++    return;
++  state.armed = false;
++  const auto& rows = state.journal.rows();
++  // Small independently framed rows on the original child's existing stderr.
++  // A partial write, dropped row or interleaved marker cannot verify against
++  // the authenticated end. No browser filesystem path is accepted.
++  for (size_t start = 0; start < rows.size();) {
++    const auto newline = rows.find('\n', start);
++    auto line =
++        "BRAID_PRODUCER_ROW_V1 " + rows.substr(start, newline + 1 - start);
++    if (std::fwrite(line.data(), 1, line.size(), stderr) != line.size())
++      return;
++    start = newline + 1;
++  }
++  const auto terminal = "braid-producer-shutdown-v1:" +
++                        base::NumberToString(base::GetCurrentProcId()) + ":" +
++                        state.run + ":" + state.epoch + ":" + state.previous +
++                        ":" + base::NumberToString(state.journal.sequence()) +
++                        ":" + Digest(rows);
++  const auto signature = "BRAID_DOCUMENT_END_V1 " + state.Sign(terminal) + "\n";
++  std::fputs(signature.c_str(), stderr);
++  std::fflush(stderr);
++}
++}  // namespace content::protocol
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_producer_api.h
+@@ -0,0 +1,38 @@
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_PRODUCER_API_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_PRODUCER_API_H_
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-forward.h"
++
++namespace content {
++class BrowserContext;
++class NavigationRequest;
++class RenderFrameHostImpl;
++namespace protocol {
++bool BraidProducerEnabled();
++void BraidProducerContextLifetime(BrowserContext*, bool birth);
++void BraidProducerHostBirth(BrowserContext*,
++                            std::string_view kind,
++                            const std::string& token,
++                            const std::string& parent);
++void BraidProducerHostDeath(BrowserContext*,
++                            std::string_view kind,
++                            const std::string& token);
++void BraidProducerRefuse(BrowserContext*, std::string_view reason);
++void BindBraidProducerStream(
++    BrowserContext*,
++    std::string_view kind,
++    const std::string& token,
++    mojo::PendingReceiver<blink::mojom::BraidProducerStream>);
++uint32_t BraidBrowserCspSend(RenderFrameHostImpl&, bool report_only);
++void BraidProducerNavigationStart(NavigationRequest&);
++void BraidProducerNavigationCommit(NavigationRequest&);
++void BraidProducerNavigationDestroyed(NavigationRequest&);
++void BraidProducerBrowserShutdown();
++}  // namespace protocol
++}  // namespace content
++#endif
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_producer_journal.h
+@@ -0,0 +1,645 @@
++// One browser-owned append-only journal. All calls run on its UI sequence.
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_PRODUCER_JOURNAL_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_PRODUCER_JOURNAL_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace content::protocol {
++
++class BraidProducerJournal {
++ public:
++  using Id = uint32_t;
++  enum class Enrollment { kCompleteCutoff, kNativeCspObservations };
++  static constexpr std::string_view kUnownedPromiseJobs =
++      "promise-job-ownership-unavailable";
++  static constexpr size_t kRecords = 8192;
++  static constexpr size_t kGenerations = 512;
++  static constexpr size_t kContexts = 128;
++
++  Id ContextBorn(bool after_root_enrollment) {
++    if (contexts_.size() == kContexts || end_prepared_ || prepared_context_) {
++      Fail("unexpected-context-birth");
++      return 0;
++    }
++    const Id id = static_cast<Id>(contexts_.size() + 1);
++    contexts_[id].requires_enrollment = after_root_enrollment;
++    Row(id, {"context", S(id), after_root_enrollment ? "new" : "startup"});
++    return id;
++  }
++
++  bool Enroll(Id id, Enrollment scope = Enrollment::kCompleteCutoff) {
++    auto* ctx = FindContext(id);
++    if (!ctx || !ctx->requires_enrollment || ctx->enrolled || ctx->gone ||
++        end_prepared_) {
++      Fail("context-enrollment-order");
++      return false;
++    }
++    ctx->enrolled = true;
++    ctx->scope = scope;
++    Row(id, {"enroll", S(id), scope == Enrollment::kCompleteCutoff
++                                  ? "complete-cutoff"
++                                  : "native-csp-observations"});
++    return !failed();
++  }
++
++  void ContextGone(Id id) {
++    auto* ctx = FindContext(id);
++    if (!ctx || ctx->gone) {
++      Fail("unowned-context-disposal");
++      return;
++    }
++    ctx->gone = true;
++    ObserveDisposal(id, {"context-gone", S(id)});
++  }
++
++  void HostBorn(Id context,
++                std::string_view kind,
++                const std::string& token,
++                const std::string& parent) {
++    auto* ctx = FindContext(context);
++    auto ancestor = origins_.find(parent);
++    if (!ctx || ctx->gone || !ctx->enrolled || prepared_context_ ||
++        end_prepared_ || !NativeToken(token) ||
++        origins_.size() >= kGenerations || origins_.contains(token) ||
++        !HostKind(kind) ||
++        (!parent.empty() &&
++         (ancestor == origins_.end() || ancestor->second.context != context))) {
++      Fail("unowned-generation-birth");
++      return;
++    }
++    Origin& origin = origins_[token];
++    origin.context = context;
++    origin.kind = kind;
++    origin.parent = parent;
++    if (kind == "dedicated" &&
++        (parent.empty() ||
++         (requests_.contains(token) && requests_.at(token) != parent))) {
++      Fail("wrong-worker-creator");
++      return;
++    }
++    Row(context,
++        {"birth", S(context), kind, token, parent.empty() ? "-" : parent});
++    // The host itself is authoritative, but it cannot acknowledge a reused
++    // shared connection or an external service-worker wake that started it.
++    if (kind == "shared" || kind == "service") {
++      Row(context, {"unsupported-worker-ingress", token, kind});
++      Fail(kind == "shared" ? "untracked-shared-connection"
++                            : "untracked-service-worker-wake");
++      return;
++    }
++    // At this pin no per-origin registration covers both pending promise
++    // reactions and thenable jobs. Neither a frame (including initial blank)
++    // nor a dedicated worker can promise a script-free lifetime at birth.
++    // Deny script enrollment before accepting the first renderer message.
++    Row(context, {"script-enrollment-refused", token, kUnownedPromiseJobs});
++    origin.script_enrollment_refused = !failed();
++    if (ctx->scope == Enrollment::kCompleteCutoff)
++      Fail(kUnownedPromiseJobs);
++  }
++
++  void HostGone(Id context, std::string_view kind, const std::string& token) {
++    auto* origin = FindOrigin(token);
++    if (!Matches(origin, context, kind) || origin->host_gone) {
++      Fail("unowned-host-disposal");
++      return;
++    }
++    origin->host_gone = true;
++    ObserveDisposal(context, {"host-gone", token});
++  }
++
++  bool Bind(Id context, std::string_view kind, const std::string& token) {
++    if (failed())
++      return false;
++    auto* origin = FindOrigin(token);
++    if (!Matches(origin, context, kind) || origin->bound || origin->host_gone) {
++      Fail("foreign-producer-pipe");
++      return false;
++    }
++    origin->bound = true;
++    Row(context, {"bind", token});
++    return !failed();
++  }
++
++  void Open(const std::string& bound, const std::string& renderer_token) {
++    auto* origin = FindOrigin(bound);
++    if (!origin || renderer_token != bound || !origin->bound ||
++        origin->opened || origin->closed) {
++      Fail("wrong-original-producer");
++      return;
++    }
++    origin->opened = true;
++    Row(origin->context, {"open", bound});
++  }
++
++  Id BrowserSend(Id context, const std::string& token, bool report_only) {
++    auto* origin = FindOrigin(token);
++    if (failed() || !Matches(origin, context, "frame") || origin->host_gone ||
++        origin->retired || handoffs_.size() >= kRecords) {
++      Fail("unowned-browser-send");
++      return 0;
++    }
++    const Id id = static_cast<Id>(handoffs_.size() + 1);
++    auto& send = handoffs_[id];
++    send.token = token;
++    send.report_only = report_only;
++    Row(context,
++        {"browser-send", S(id), token, report_only ? "report" : "dom"});
++    return id;
++  }
++
++  void Received(const std::string& token, Id id, bool report_only) {
++    auto* origin = FindOrigin(token);
++    auto it = handoffs_.find(id);
++    if (!Active(origin) || it == handoffs_.end() || it->second.token != token ||
++        it->second.received || it->second.report_only != report_only) {
++      Fail("foreign-browser-receive");
++      return;
++    }
++    it->second.received = true;
++    Row(origin->context,
++        {"receive", S(id), token, report_only ? "report" : "dom"});
++  }
++
++  void ChildRequested(const std::string& parent, const std::string& child) {
++    const auto* origin = FindOrigin(parent);
++    const auto* born = FindOrigin(child);
++    if (!Active(origin) || !NativeToken(child) ||
++        requests_.size() >= kGenerations ||
++        (born && (born->kind != "dedicated" || born->parent != parent)) ||
++        !requests_.emplace(child, parent).second) {
++      Fail("unowned-worker-creation");
++      return;
++    }
++    Row(origin->context, {"worker-request", parent, child});
++  }
++
++  void NavigationStart(int64_t id, const std::string& source) {
++    const auto* origin = FindOrigin(source);
++    if (!origin || origin->kind != "frame" || origin->host_gone ||
++        end_prepared_ || prepared_context_ || navigations_.size() >= kRecords ||
++        !navigations_.emplace(id, origin->context).second) {
++      Fail("unowned-navigation-start");
++      return;
++    }
++    Row(origin->context, {"navigation-start", std::to_string(id), source});
++  }
++
++  // The two streams may reach the browser in either order. The target must
++  // still be the same worker or the exact creator in its browser birth row.
++  void MessageSent(const std::string& source,
++                   const std::string& id,
++                   const std::string& target) {
++    const auto* origin = FindOrigin(source);
++    if (!Active(origin) || !NativeToken(id) ||
++        (target == "owner" ? origin->kind != "dedicated"
++                           : !NativeToken(target)) ||
++        (!messages_.contains(id) && messages_.size() >= kRecords)) {
++      Fail("unowned-message-send");
++      return;
++    }
++    const auto& peer = target == "owner" ? origin->parent : target;
++    auto& msg = messages_[id];
++    if (!msg.source.empty() ||
++        (!msg.receiver.empty() && msg.receiver != peer)) {
++      Fail("wrong-message-peer");
++      return;
++    }
++    msg.source = source;
++    msg.target = peer;
++    msg.to_owner = target == "owner";
++    Row(origin->context, {"message-send", id, source, peer});
++  }
++
++  void MessageReturned(const std::string& receiver, const std::string& id) {
++    const auto* origin = FindOrigin(receiver);
++    if (!Active(origin) || !NativeToken(id) ||
++        (!messages_.contains(id) && messages_.size() >= kRecords)) {
++      Fail("unowned-message-return");
++      return;
++    }
++    auto& msg = messages_[id];
++    if (!msg.receiver.empty() ||
++        (!msg.target.empty() && msg.target != receiver)) {
++      Fail("wrong-message-receiver");
++      return;
++    }
++    msg.receiver = receiver;
++    Row(origin->context, {"message-return", id, receiver});
++  }
++
++  void NavigationEnd(int64_t id, const std::string& destination) {
++    auto it = navigations_.find(id);
++    const auto* dest = FindOrigin(destination);
++    if (it == navigations_.end() || !it->second ||
++        (destination != "canceled" && !Matches(dest, it->second, "frame"))) {
++      Fail("unowned-navigation-end");
++      return;
++    }
++    Row(it->second, {"navigation-end", std::to_string(id), destination});
++    it->second = 0;
++  }
++
++  bool NavigationPending(int64_t id) const {
++    auto it = navigations_.find(id);
++    return it != navigations_.end() && it->second;
++  }
++
++  void Produced(const std::string& token,
++                Id sequence,
++                std::string_view type,
++                Id handoff) {
++    auto* origin = FindOrigin(token);
++    if (!Active(origin) || sequence != origin->returned.size() + 1 ||
++        !(origin->kind == "frame" ? FrameProduction(type) : type == "worker") ||
++        count_ >= kRecords) {
++      Fail("invalid-production");
++      return;
++    }
++    if (handoff) {
++      auto it = handoffs_.find(handoff);
++      if (it == handoffs_.end() || it->second.token != token ||
++          it->second.report_only || it->second.production) {
++        Fail("invalid-production-handoff");
++        return;
++      }
++      it->second.production = sequence;
++    }
++    origin->returned.push_back(false);
++    Row(origin->context, {"produce", token, S(sequence), type, S(handoff)});
++  }
++
++  void Returned(const std::string& token,
++                Id sequence,
++                std::string_view recipient) {
++    auto* origin = FindOrigin(token);
++    if (!Active(origin) || !sequence || sequence > origin->returned.size() ||
++        origin->returned[sequence - 1] ||
++        !(origin->kind == "frame"
++              ? (recipient == "document" || recipient == "element" ||
++                 recipient == "open-shadow-element" ||
++                 recipient == "closed-shadow-element")
++              : recipient == "worker")) {
++      Fail("invalid-dispatch-return");
++      return;
++    }
++    origin->returned[sequence - 1] = true;
++    ++origin->returns;
++    Row(origin->context, {"return", token, S(sequence), recipient});
++  }
++
++  // Native loader observer, qualified by the original stream. A finish
++  // proves this callback returned; it cannot acknowledge a CSP dispatch.
++  void Resource(const std::string& token, uint64_t id, std::string_view phase) {
++    auto* origin = FindOrigin(token);
++    if (!Active(origin) || !id || count_ >= kRecords) {
++      Fail("unowned-resource");
++      return;
++    }
++    // One request can finish at the resource observer while its original
++    // ThreadableLoaderClient is still running. These are different receipts.
++    if (phase.starts_with("client-")) {
++      const auto transition = phase.substr(7);
++      if (transition == "open") {
++        if (!origin->clients.emplace(id, false).second) {
++          Fail("duplicate-fetch-client");
++          return;
++        }
++        ++origin->pending_clients;
++      } else {
++        auto it = origin->clients.find(id);
++        if (it == origin->clients.end() || it->second ||
++            (transition != "finished" && transition != "failed" &&
++             transition != "canceled" && transition != "redirect-blocked")) {
++          Fail("invalid-fetch-client-return");
++          return;
++        }
++        it->second = true;
++        --origin->pending_clients;
++      }
++      Row(origin->context,
++          {"fetch-client", token, std::to_string(id), transition});
++      return;
++    }
++    auto& resources = origin->resources;
++    auto it = resources.find(id);
++    if (phase == "send" && it == resources.end()) {
++      resources.emplace(id, ResourceState::kSent);
++      ++origin->pending_resources;
++    } else if (it == resources.end() || it->second == ResourceState::kDone) {
++      Fail("missing-resource-send");
++      return;
++    } else if (phase == "redirect" && it->second == ResourceState::kSent) {
++      // The original request remains outstanding across the redirect.
++    } else if (phase == "response" && it->second == ResourceState::kSent) {
++      it->second = ResourceState::kResponse;
++    } else if ((phase == "finish" && it->second == ResourceState::kResponse) ||
++               phase == "cancel" || phase == "error") {
++      it->second = ResourceState::kDone;
++      --origin->pending_resources;
++    } else {
++      Fail("invalid-resource-transition");
++      return;
++    }
++    Row(origin->context, {"resource", token, std::to_string(id), phase});
++  }
++
++  void Retire(const std::string& token, Id count) {
++    auto* origin = FindOrigin(token);
++    if (!Active(origin) || origin->returned.size() != count ||
++        origin->returns != count || origin->pending_resources ||
++        origin->pending_clients || !HandoffsReturned(token)) {
++      RefuseFrom(token, "unsettled-producer-retirement");
++      return;
++    }
++    origin->retired = true;
++    Row(origin->context, {"retire", token, S(count)});
++  }
++
++  void Disconnect(const std::string& token) {
++    auto* origin = FindOrigin(token);
++    if (!origin || !origin->retired || origin->closed) {
++      Fail("producer-disconnected-before-retirement");
++      return;
++    }
++    origin->closed = true;
++    Row(origin->context, {"disconnect", token});
++  }
++
++  bool PrepareContext(Id id) {
++    auto* ctx = FindContext(id);
++    if (failed() || !ctx || !ctx->enrolled || ctx->gone || prepared_context_ ||
++        end_prepared_) {
++      Fail("context-prepare-order");
++      return false;
++    }
++    prepared_context_ = id;
++    Row(id, {"prepare-context", S(id)});
++    return !failed();
++  }
++
++  bool ReadyContext() const {
++    auto it = contexts_.find(prepared_context_);
++    return !failed() && it != contexts_.end() && it->second.gone &&
++           AllSettled(prepared_context_);
++  }
++
++  bool VerifyContext(Id id) {
++    if (id != prepared_context_ || !ReadyContext()) {
++      Fail("context-retirement-unproven");
++      return false;
++    }
++    contexts_.at(id).verified = true;
++    Row(id, {"verify-context", S(id)});
++    prepared_context_ = 0;
++    return !failed();
++  }
++
++  // Observation checkpoints can still verify CSP receipts for these exact
++  // origins. No observation-only enrollment can authorize browser shutdown.
++  std::string_view CutoffRefusal() const {
++    if (std::any_of(origins_.begin(), origins_.end(), [](const auto& entry) {
++          return entry.second.script_enrollment_refused;
++        }))
++      return kUnownedPromiseJobs;
++    for (const auto& [id, ctx] : contexts_) {
++      if (ctx.scope == Enrollment::kNativeCspObservations)
++        return "observation-only-context";
++    }
++    return {};
++  }
++
++  bool PrepareEnd() {
++    if (auto reason = CutoffRefusal(); !reason.empty()) {
++      Fail(reason);
++      return false;
++    }
++    if (failed() || end_prepared_ || prepared_context_ || contexts_.empty()) {
++      Fail("browser-prepare-order");
++      return false;
++    }
++    bool verified_context = false;
++    for (const auto& [id, ctx] : contexts_) {
++      if (ctx.requires_enrollment && !ctx.verified) {
++        Fail("unverified-private-context");
++        return false;
++      }
++      verified_context |= ctx.verified;
++    }
++    if (!verified_context) {
++      Fail("no-owned-context-verified");
++      return false;
++    }
++    end_prepared_ = true;
++    Row(0, {"prepare-browser"});
++    return !failed();
++  }
++
++  void Checkpoint(Id context,
++                  const std::string& ticket,
++                  std::string_view signature_digest) {
++    Row(context, {"checkpoint", ticket, signature_digest});
++  }
++
++  bool Terminal() {
++    if (failed() || !CutoffRefusal().empty() || !end_prepared_ || terminal_ ||
++        std::any_of(contexts_.begin(), contexts_.end(),
++                    [](const auto& ctx) { return !ctx.second.gone; }) ||
++        !AllSettled(0)) {
++      Fail("browser-producers-unsettled");
++      return false;
++    }
++    Row(0, {"browser-shutdown"});
++    terminal_ = true;
++    return !failed();
++  }
++
++  void RefuseFrom(const std::string& token, std::string_view why) {
++    auto* origin = FindOrigin(token);
++    // A browser worklet-host veto can arrive before the creator's pipe. Keep
++    // its original-token observation without ever reopening the failed run.
++    if (failure_ == why && origin && origin->opened && !origin->retired &&
++        !origin->closed && !origin->refusal_observed && SafeLabel(why)) {
++      ObserveDisposal(origin->context, {"rejected-publication", token, why});
++      origin->refusal_observed = true;
++      return;
++    }
++    if (!Active(origin) || !SafeLabel(why)) {
++      Fail("invalid-producer-refusal");
++      return;
++    }
++    Row(origin->context, {"rejected-publication", token, why});
++    origin->refusal_observed = true;
++    Fail(why);
++  }
++  void Fail(std::string_view why) {
++    if (!failure_.empty())
++      return;
++    failure_ = SafeLabel(why) ? why : "native-refusal";
++    if (!terminal_ && count_ < kRecords)
++      rows_ += S(++count_) + ":refuse:" + failure_ + "\n";
++  }
++  bool failed() const { return !failure_.empty(); }
++  const std::string& failure() const { return failure_; }
++  const std::string& rows() const { return rows_; }
++  Id sequence() const { return count_; }
++  bool has_origins() const { return !origins_.empty(); }
++  bool IsLiveFrame(Id ctx, const std::string& token) const {
++    auto it = origins_.find(token);
++    // A strict control can still identify the denied, live document. This
++    // read grants no producer pipe or permission to arm the terminal signer.
++    return it != origins_.end() &&
++           (!failed() || (failure_ == kUnownedPromiseJobs &&
++                          it->second.script_enrollment_refused)) &&
++           Matches(&it->second, ctx, "frame") && !it->second.host_gone &&
++           !it->second.retired && !it->second.closed;
++  }
++
++ private:
++  struct Context {
++    Enrollment scope = Enrollment::kCompleteCutoff;
++    bool requires_enrollment = false, enrolled = false, gone = false,
++         verified = false;
++  };
++  enum class ResourceState { kSent, kResponse, kDone };
++  struct Origin {
++    Id context = 0;
++    std::string kind, parent;
++    bool bound = false, opened = false, host_gone = false;
++    bool script_enrollment_refused = false;
++    bool retired = false, closed = false, refusal_observed = false;
++    std::vector<bool> returned;
++    Id returns = 0;
++    std::map<uint64_t, ResourceState> resources;
++    Id pending_resources = 0;
++    std::map<uint64_t, bool> clients;
++    Id pending_clients = 0;
++  };
++  struct Handoff {
++    std::string token;
++    bool report_only = false, received = false;
++    Id production = 0;
++  };
++  struct Message {
++    std::string source, target, receiver;
++    bool to_owner = false;
++  };
++  static std::string S(Id id) { return std::to_string(id); }
++  static bool SafeLabel(std::string_view label) {
++    return !label.empty() && label.size() <= 64 &&
++           label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") ==
++               std::string_view::npos;
++  }
++  static bool FrameProduction(std::string_view type) {
++    return type == "html-element" || type == "xhtml-element" ||
++           type == "svg-element" || type == "html-document" ||
++           type == "xhtml-document" || type == "svg-document";
++  }
++  static bool HostKind(std::string_view kind) {
++    return kind == "frame" || kind == "dedicated" || kind == "shared" ||
++           kind == "service";
++  }
++  static bool NativeToken(const std::string& value) {
++    return value.size() == 32 &&
++           value.find_first_not_of("0123456789ABCDEF") == std::string::npos;
++  }
++  Context* FindContext(Id id) {
++    auto it = contexts_.find(id);
++    return it == contexts_.end() ? nullptr : &it->second;
++  }
++  Origin* FindOrigin(const std::string& token) {
++    auto it = origins_.find(token);
++    return it == origins_.end() ? nullptr : &it->second;
++  }
++  static bool Matches(const Origin* origin, Id ctx, std::string_view kind) {
++    return origin && origin->context == ctx && origin->kind == kind;
++  }
++  bool Active(const Origin* origin) const {
++    // Host destruction and independent pipe delivery can race. The ordered
++    // original pipe, not a host disappearance, defines renderer retirement.
++    return !failed() && origin && origin->opened && !origin->retired &&
++           !origin->closed;
++  }
++  bool HandoffsReturned(const std::string& token) const {
++    for (const auto& [id, send] : handoffs_) {
++      if (send.token == token &&
++          (!send.received || (!send.report_only && !send.production)))
++        return false;
++    }
++    return true;
++  }
++  bool AllSettled(Id context) const {
++    for (const auto& [token, origin] : origins_) {
++      if ((!context || context == origin.context) &&
++          (!origin.host_gone || !origin.retired || !origin.closed ||
++           !HandoffsReturned(token) ||
++           (origin.kind == "dedicated" && !requests_.contains(token))))
++        return false;
++    }
++    for (const auto& [child, parent] : requests_) {
++      if ((!context || origins_.at(parent).context == context) &&
++          !origins_.contains(child))
++        return false;
++    }
++    for (const auto& [id, active_context] : navigations_) {
++      if (active_context && (!context || active_context == context))
++        return false;
++    }
++    for (const auto& [id, msg] : messages_) {
++      const auto& known =
++          origins_.at(msg.source.empty() ? msg.receiver : msg.source);
++      if (context && context != known.context)
++        continue;
++      auto peer = origins_.find(msg.target);
++      if (msg.source.empty() || msg.receiver.empty() ||
++          msg.target != msg.receiver || peer == origins_.end() ||
++          known.context != peer->second.context ||
++          (!msg.to_owner && (peer->second.kind != "dedicated" ||
++                             peer->second.parent != msg.source)))
++        return false;
++    }
++    return true;
++  }
++  void Row(Id context, std::initializer_list<std::string_view> fields) {
++    if (failed())
++      return;
++    if (count_ >= kRecords || terminal_ ||
++        (prepared_context_ && prepared_context_ != context)) {
++      Fail("journal-overflow-or-unrelated-write");
++      return;
++    }
++    Append(fields);
++  }
++  void ObserveDisposal(Id context,
++                       std::initializer_list<std::string_view> fields) {
++    if (!failed())
++      Row(context, fields);
++    else if (count_ < kRecords && !terminal_)
++      Append(fields);
++  }
++  void Append(std::initializer_list<std::string_view> fields) {
++    rows_ += S(++count_);
++    for (auto field : fields) {
++      rows_ += ':';
++      rows_ += field;
++    }
++    rows_ += '\n';
++  }
++  std::map<Id, Context> contexts_;
++  std::map<std::string, Origin> origins_;
++  std::map<Id, Handoff> handoffs_;
++  std::map<std::string, std::string> requests_;
++  std::map<int64_t, Id> navigations_;
++  std::map<std::string, Message> messages_;
++  std::string rows_, failure_;
++  Id count_ = 0, prepared_context_ = 0;
++  bool end_prepared_ = false, terminal_ = false;
++};
++}  // namespace content::protocol
++#endif
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -6,6 +6,7 @@
+
+ #include <string.h>
+ #include "content/browser/devtools/protocol/braid_inventory.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/protocol/braid_receiver.h"
+ #include "content/browser/devtools/protocol/braid_document_receipt_log.h"
+ #include "content/browser/devtools/protocol/braid_ordinary_close.h"
+@@ -482,7 +483,7 @@
+     base::NumberToString(frame.GetProcess()->GetID().value())+":"+(parent?base::NumberToString(parent->GetFrameTreeNodeId().value()):"-"));
+ }
+ Response BrowserHandler::BeginBraidInventory(const std::string& context,const std::string& epoch,const std::string& public_key,std::string* run) {
+-  if(!braid_browser_session_ || braid_ || !BraidHex(epoch,32))return Response::ServerError("invalid browser enrollment");
++  if(BraidProducerEnabled() || !braid_browser_session_ || braid_ || !BraidHex(epoch,32))return Response::ServerError("invalid browser enrollment");
+   BrowserContext* ctx=nullptr;auto found=FindBrowserContext(context,&ctx);if(!found.IsSuccess())return found;
+   if(!ctx->IsOffTheRecord() || ctx->GetUserData(&kBraidSlot))return Response::ServerError("context already used");
+   auto slot=std::make_unique<BraidSlot>();braid_=std::make_shared<BraidInventory>();slot->run=braid_;
+--- a/content/browser/devtools/protocol/browser_handler.h
++++ b/content/browser/devtools/protocol/browser_handler.h
+@@ -48,6 +48,17 @@
+   void Wire(UberDispatcher* dispatcher) override;
+
+   Response Disable() override;
++  Response BeginBraidProducerJournal(const std::string&, const std::string&,
++                                     std::string*, std::string*) override;
++  Response EnrollBraidProducerContext(const std::string&, const std::string&,
++                                      const std::string&, int*) override;
++  Response ReadBraidProducerJournal(const std::string&, int*, std::string*,
++                                    std::string*, bool*, std::string*) override;
++  Response IdentifyBraidProducerFrame(const std::string&, int, const std::string&,
++                                      const std::string&, std::string*, std::string*) override;
++  Response CheckpointBraidProducerJournal(
++      const std::string&, const std::string&, int, int, const std::string&,
++      const std::string&, const std::string&, std::string*, std::string*) override;
+   Response ReadBraidDocumentReceipts(const std::string& run, std::string* generation,
+                                      std::string* records, bool* opened, bool* settled,
+                                      bool* disposed, bool* failed) override;
+@@ -158,6 +169,7 @@
+       DevToolsDownloadManagerDelegate::DownloadBehaviorOverrideHandle>
+       download_behavior_overrides_;
+   std::shared_ptr<BraidInventory> braid_;
++  std::string braid_producer_run_;
+   const bool braid_browser_session_;
+   bool download_events_enabled_;
+   const bool allow_set_download_behavior_;
+--- a/content/browser/devtools/protocol_config.json
++++ b/content/browser/devtools/protocol_config.json
+@@ -19,7 +19,7 @@
+             },
+             {
+                 "domain": "Browser",
+-                "include": ["getVersion", "getHistograms", "getHistogram", "getBrowserCommandLine", "grantPermissions", "setDownloadBehavior", "cancelDownload", "resetPermissions", "crash", "crashGpuProcess", "setPermission", "getGlobalPrivacyControl", "setGlobalPrivacyControl", "addMockCamera", "beginBraidInventory", "readBraidInventory", "enableBraidNavigations", "armBraidReceiverFault", "exerciseBraidLifecycleUpdate", "readBraidNavigations", "prepareBraidFence", "verifyBraidDisposal", "readBraidDocumentReceipts", "prepareBraidDocumentReceipt", "armBraidDocumentReceiptEnd"],
++                "include": ["getVersion", "getHistograms", "getHistogram", "getBrowserCommandLine", "grantPermissions", "setDownloadBehavior", "cancelDownload", "resetPermissions", "crash", "crashGpuProcess", "setPermission", "getGlobalPrivacyControl", "setGlobalPrivacyControl", "addMockCamera", "beginBraidInventory", "readBraidInventory", "enableBraidNavigations", "armBraidReceiverFault", "exerciseBraidLifecycleUpdate", "readBraidNavigations", "prepareBraidFence", "verifyBraidDisposal", "readBraidDocumentReceipts", "prepareBraidDocumentReceipt", "armBraidDocumentReceiptEnd", "beginBraidProducerJournal", "enrollBraidProducerContext", "readBraidProducerJournal", "identifyBraidProducerFrame", "checkpointBraidProducerJournal"],
+                 "async": ["grantPermissions", "resetPermissions", "setPermission"]
+             },
+             {
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -4,6 +4,7 @@
+
+ #include "content/browser/renderer_host/navigation_request.h"
+ #include "content/browser/devtools/protocol/braid_inventory.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+
+ #include <algorithm>
+ #include <memory>
+@@ -2257,6 +2258,7 @@
+ }
+
+ NavigationRequest::~NavigationRequest() {
++  protocol::BraidProducerNavigationDestroyed(*this);
+   TRACE_EVENT("navigation", "NavigationRequest::~NavigationRequest",
+               perfetto::TerminatingFlow::FromPointer(this));
+   is_destructing_ = true;
+@@ -2467,6 +2469,7 @@
+ }
+
+ void NavigationRequest::BeginNavigation() {
++  protocol::BraidProducerNavigationStart(*this);
+   protocol::BraidBeginNavigation(*this);
+   begin_navigation_time_ = base::TimeTicks::Now();
+   TRACE_EVENT("navigation", "NavigationRequest::BeginNavigation",
+@@ -9600,6 +9603,7 @@
+   }
+
+   protocol::BraidCommitNavigation(*this, state_ == DID_COMMIT);
++  protocol::BraidProducerNavigationCommit(*this);
+   // DO NOT ADD CODE after this.
+   // UnblockPendingSubframeNavigationRequestsIfNeeded() resumes throttles, which
+   // may cause the destruction of this NavigationRequest.
+--- a/third_party/blink/public/devtools_protocol/domains/Browser.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Browser.pdl
+@@ -431,6 +431,56 @@
+     returns
+       string publicKey
+
++  experimental command beginBraidProducerJournal
++    parameters
++      string epoch
++      string publicKey
++    returns
++      string runId
++      string browserKey
++
++  experimental command enrollBraidProducerContext
++    parameters
++      string runId
++      string browserContextId
++      # complete-cutoff, or bounded native-csp-observations (never a cutoff).
++      string scope
++    returns
++      integer context
++
++  experimental command readBraidProducerJournal
++    parameters
++      string runId
++    returns
++      integer sequence
++      string journal
++      string reason
++      boolean contextReady
++      string proof
++
++  experimental command identifyBraidProducerFrame
++    parameters
++      string runId
++      integer context
++      string targetId
++      string frameId
++    returns
++      string generation
++      string proof
++
++  experimental command checkpointBraidProducerJournal
++    parameters
++      string runId
++      string phase
++      integer context
++      integer sequence
++      string digest
++      string previous
++      string signature
++    returns
++      string ticket
++      string proof
++
+   experimental command verifyBraidDisposal
+     parameters
+       string runId
+--- a/third_party/blink/public/mojom/frame/braid_receiver.mojom
++++ b/third_party/blink/public/mojom/frame/braid_receiver.mojom
+@@ -19,3 +19,18 @@
+   UnsupportedChild(BraidUntrackedChild kind);
+   Lost();
+ };
++
++// One endpoint, identified by the browser's original host and token at bind.
++interface BraidProducerStream {
++  Open(string generation);
++  ChildRequested(string token);
++  MessageSent(string id, string target);
++  MessageReturned(string id);
++  Resource(uint64 id, string phase);
++  Refuse(string reason);
++  Produced(uint32 sequence, string kind, uint32 handoff);
++  Returned(uint32 sequence, string recipient);
++  Received(uint32 handoff, bool report_only);
++  Retire(uint32 produced);
++  Lost();
++};
+--- a/third_party/blink/renderer/core/fetch/fetch_manager.cc
++++ b/third_party/blink/renderer/core/fetch/fetch_manager.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/fetch/fetch_manager.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
+ #include <inttypes.h>
+ #include <stdint.h>
+@@ -1604,6 +1605,8 @@
+     uint32_t url_loader_options = network::mojom::blink::kURLLoadOptionNone;
+     // Computes a unique request_id for this renderer process.
+     int request_id = GenerateRequestId();
++    // The browser can start this request after the initiating document dies.
++    BraidProducerStream::RefuseFrom(GetExecutionContext(), "untracked-deferred-fetch");
+     factory->CreateFetchLaterLoader(
+         loader_.BindNewEndpointAndPassReceiver(
+             GetExecutionContext()->GetTaskRunner(FetchLaterManager::kTaskType)),
+--- a/third_party/blink/renderer/core/frame/dom_window.cc
++++ b/third_party/blink/renderer/core/frame/dom_window.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/frame/dom_window.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
+ #include <algorithm>
+ #include <memory>
+@@ -1100,6 +1101,7 @@
+   posted_message->source = source;
+   posted_message->user_activation = user_activation;
+   posted_message->delegated_capability = delegated_capability;
++  BraidProducerStream::RefuseFrom(source, "untracked-window-message");
+   SchedulePostMessage(posted_message);
+ }
+
+--- a/third_party/blink/renderer/core/frame/reporting_observer.cc
++++ b/third_party/blink/renderer/core/frame/reporting_observer.cc
+@@ -7,6 +7,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/report.h"
+ #include "third_party/blink/renderer/core/frame/reporting_context.h"
+ #include "third_party/blink/renderer/platform/bindings/script_state.h"
+@@ -28,6 +29,7 @@
+     : ActiveScriptWrappable<ReportingObserver>({}),
+       ExecutionContextClient(execution_context),
+       execution_context_(execution_context),
++      braid_owner_(BraidProducerStream::From(execution_context)),
+       callback_(callback),
+       options_(options),
+       registered_(false) {}
+@@ -49,6 +51,10 @@
+   if (!ObservedType(report->type()))
+     return;
+
++  // Includes replay to a newly registered buffered observer. Returning from
++  // the original native report cannot acknowledge this later script callback.
++  if (braid_owner_)
++    braid_owner_->Refuse("untracked-report-observer");
+   report_queue_.push_back(report);
+
+   // When the first report of a batch is queued, make a task to report the whole
+--- a/third_party/blink/renderer/core/frame/reporting_observer.h
++++ b/third_party/blink/renderer/core/frame/reporting_observer.h
+@@ -4,6 +4,8 @@
+
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_REPORTING_OBSERVER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_REPORTING_OBSERVER_H_
++
++#include <memory>
+
+ #include "third_party/blink/renderer/bindings/core/v8/active_script_wrappable.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_reporting_observer_callback.h"
+@@ -15,6 +17,7 @@
+
+ namespace blink {
+
++class BraidProducerStream;
+ class ExecutionContext;
+ class Report;
+ class V8ReportingObserverCallback;
+@@ -62,6 +65,7 @@
+
+  private:
+   Member<ExecutionContext> execution_context_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
+   Member<V8ReportingObserverCallback> callback_;
+   Member<ReportingObserverOptions> options_;
+   HeapVector<Member<Report>> report_queue_;
+--- a/third_party/blink/renderer/core/loader/resource_load_observer_for_frame.cc
++++ b/third_party/blink/renderer/core/loader/resource_load_observer_for_frame.cc
+@@ -47,6 +47,7 @@
+ #include "third_party/blink/renderer/platform/scheduler/public/task_attribution_tracker.h"
+
+ #include "third_party/blink/renderer/core/frame/csp/fixture_async_work.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
+ namespace blink {
+ namespace {
+@@ -111,7 +112,13 @@
+     const ResourceFetcherProperties& fetcher_properties)
+     : document_loader_(loader),
+       document_(document),
+-      fetcher_properties_(fetcher_properties) {}
++      fetcher_properties_(fetcher_properties),
++      braid_owner_(BraidProducerStream::From(document.domWindow())) {
++  if (braid_owner_ &&
++      !braid_owner_->Matches(String::FromUtf8(document.Token().ToString()))) {
++    braid_owner_->Refuse("foreign-resource-document");
++  }
++}
+ ResourceLoadObserverForFrame::~ResourceLoadObserverForFrame() = default;
+
+ void ResourceLoadObserverForFrame::DidStartRequest(
+@@ -150,6 +157,8 @@
+   LocalFrame* frame = document_->GetFrame();
+   DCHECK(frame);
+   if(auto work=FixtureAsyncWork::From(document_->domWindow()))work->Send(request.InspectorId(),!redirect_response.IsNull());
++  if (braid_owner_)
++    braid_owner_->Resource(request.InspectorId(), redirect_response.IsNull() ? "send" : "redirect");
+   if (redirect_response.IsNull()) {
+     // Progress doesn't care about redirects, only notify it when an
+     // initial request is sent.
+@@ -192,6 +201,8 @@
+   LocalFrame* frame = document_->GetFrame();
+   DCHECK(frame);
+
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, "response");
+   // Track resource metrics by identifier for byte tracking in DidReceiveData.
+   // Only track resources that actually have responses and will send data.
+   if (!guardrails_policy_state_initialized_) {
+@@ -348,6 +359,8 @@
+   auto work=FixtureAsyncWork::From(document_->domWindow());
+   document_->CheckCompleted();
+   if(work)work->Finish(identifier,true);
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, "finish");
+ }
+
+ void ResourceLoadObserverForFrame::DidFailLoading(
+@@ -380,6 +393,8 @@
+   }
+   document_->CheckCompleted();
+   if(original_work){if(error.IsCancellation())original_work->Cancel(identifier);else original_work->Finish(identifier,false);}
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, error.IsCancellation() ? "cancel" : "error");
+ }
+
+ void ResourceLoadObserverForFrame::DidChangeRenderBlockingBehavior(
+--- a/third_party/blink/renderer/core/loader/resource_load_observer_for_frame.h
++++ b/third_party/blink/renderer/core/loader/resource_load_observer_for_frame.h
+@@ -6,6 +6,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_LOADER_RESOURCE_LOAD_OBSERVER_FOR_FRAME_H_
+
+ #include <inttypes.h>
++#include <memory>
+
+ #include "base/containers/span.h"
+ #include "third_party/blink/public/mojom/permissions_policy/policy_disposition.mojom-blink-forward.h"
+@@ -16,6 +17,7 @@
+
+ namespace blink {
+
++class BraidProducerStream;
+ class CoreProbeSink;
+ class Document;
+ class DocumentLoader;
+@@ -75,6 +77,7 @@
+   const Member<DocumentLoader> document_loader_;
+   const Member<Document> document_;
+   const Member<const ResourceFetcherProperties> fetcher_properties_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
+
+   // Track resource metrics by identifier for network-efficiency-guardrails
+   // byte limit enforcement.
+--- a/third_party/blink/renderer/core/loader/resource_load_observer_for_worker.cc
++++ b/third_party/blink/renderer/core/loader/resource_load_observer_for_worker.cc
+@@ -7,10 +7,13 @@
+ #include "services/network/public/cpp/ip_address_space_util.h"
+ #include "third_party/blink/renderer/core/core_probe_sink.h"
+ #include "third_party/blink/renderer/core/core_probes_inl.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
+ #include "third_party/blink/renderer/core/loader/mixed_content_checker.h"
+ #include "third_party/blink/renderer/core/loader/worker_fetch_context.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/fetch_client_settings_object.h"
++#include "third_party/blink/renderer/platform/loader/fetch/resource_error.h"
++#include "third_party/blink/renderer/platform/loader/fetch/resource_request.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher_properties.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
+ #include "third_party/blink/renderer/platform/loader/mixed_content.h"
+@@ -25,7 +28,8 @@
+     : probe_(probe),
+       fetcher_properties_(properties),
+       worker_fetch_context_(worker_fetch_context),
+-      devtools_worker_token_(devtools_worker_token) {}
++      devtools_worker_token_(devtools_worker_token),
++      braid_owner_(BraidProducerStream::From(worker_fetch_context.GetExecutionContext())) {}
+
+ ResourceLoadObserverForWorker::~ResourceLoadObserverForWorker() = default;
+
+@@ -39,6 +43,8 @@
+     const ResourceLoaderOptions& options,
+     RenderBlockingBehavior render_blocking_behavior,
+     const Resource* resource) {
++  if (braid_owner_)
++    braid_owner_->Resource(request.InspectorId(), redirect_response.IsNull() ? "send" : "redirect");
+   probe::WillSendRequest(
+       worker_fetch_context_->GetExecutionContext(), nullptr,
+       fetcher_properties_->GetFetchClientSettingsObject().GlobalObjectUrl(),
+@@ -88,6 +94,8 @@
+     const ResourceResponse& response,
+     const Resource* resource,
+     ResponseSource) {
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, "response");
+   RecordPrivateNetworkAccessFeature(
+       worker_fetch_context_->GetExecutionContext(), response);
+
+@@ -125,6 +133,8 @@
+     int64_t decoded_body_length) {
+   probe::DidFinishLoading(probe_, identifier, nullptr, finish_time,
+                           encoded_data_length, decoded_body_length);
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, "finish");
+ }
+
+ void ResourceLoadObserverForWorker::DidFailLoading(const KURL&,
+@@ -134,6 +144,8 @@
+                                                    IsInternalRequest) {
+   probe::DidFailLoading(probe_, identifier, nullptr, error,
+                         devtools_worker_token_);
++  if (braid_owner_)
++    braid_owner_->Resource(identifier, error.IsCancellation() ? "cancel" : "error");
+ }
+
+ bool ResourceLoadObserverForWorker::InterestedInAllRequests() {
+--- a/third_party/blink/renderer/core/loader/resource_load_observer_for_worker.h
++++ b/third_party/blink/renderer/core/loader/resource_load_observer_for_worker.h
+@@ -6,6 +6,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_LOADER_RESOURCE_LOAD_OBSERVER_FOR_WORKER_H_
+
+ #include <inttypes.h>
++#include <memory>
+
+ #include "base/containers/span.h"
+ #include "base/unguessable_token.h"
+@@ -13,6 +14,7 @@
+
+ namespace blink {
+
++class BraidProducerStream;
+ class CoreProbeSink;
+ class ResourceFetcherProperties;
+ class WorkerFetchContext;
+@@ -68,6 +70,7 @@
+   const Member<const ResourceFetcherProperties> fetcher_properties_;
+   const Member<WorkerFetchContext> worker_fetch_context_;
+   const base::UnguessableToken devtools_worker_token_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
+ };
+
+ }  // namespace blink
+--- a/third_party/blink/renderer/core/loader/threadable_loader.cc
++++ b/third_party/blink/renderer/core/loader/threadable_loader.cc
+@@ -30,6 +30,7 @@
+  */
+
+ #include "third_party/blink/renderer/core/loader/threadable_loader.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/fixture_async_work.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/inspector/identifiers_factory.h"
+@@ -39,6 +40,7 @@
+
+
+ #include <memory>
++#include <utility>
+
+ #include "base/metrics/histogram_functions.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -158,6 +160,7 @@
+     ResourceFetcher* resource_fetcher)
+     : resource_loader_options_(resource_loader_options),
+       client_(client),
++      braid_owner_(BraidProducerStream::From(&execution_context)),
+       execution_context_(execution_context),
+       resource_fetcher_(resource_fetcher),
+       request_mode_(network::mojom::RequestMode::kSameOrigin),
+@@ -193,12 +196,23 @@
+   win->GetBrowserInterfaceBroker().GetInterface(fixture_receiver_->pipe.BindNewPipeAndPassReceiver());
+  }
+ void ThreadableLoader::FixtureAdmitRequest(uint64_t identifier){
++  if (braid_owner_) {
++    if (!identifier || braid_client_ || execution_context_->IsContextDestroyed() ||
++        braid_owner_ != BraidProducerStream::From(execution_context_.Get())) {
++      braid_owner_->Refuse("fetch-client-original-lost");
++    } else {
++      braid_client_ = identifier;
++      braid_owner_->Resource(identifier, "client-open");
++    }
++  }
+   if(!fixture_receiver_)return;auto* win=DynamicTo<LocalDOMWindow>(execution_context_.Get());
+   if(!win||win!=fixture_receiver_->window.Get()||!win->document()||win->document()->Token().ToString()!=fixture_receiver_->owner->eligible_original||!fixture_receiver_->key.empty()){fixture_receiver_.reset();return;}
+   auto& r=*fixture_receiver_;r.key=IdentifiersFactory::SubresourceRequestId(identifier);
+   r.pipe->Open(r.original,r.nonce,r.key,blink::BindOnce([](std::shared_ptr<OriginalReceiver> orig,const String& mode){orig->armed=true;orig->mode=mode;OriginalReceiver::MaybeReport(orig);},fixture_receiver_));
+ }
+ void ThreadableLoader::Start(ResourceRequest request) {
++  if (braid_owner_ && request.GetKeepalive())
++    braid_owner_->Refuse("untracked-keepalive-client");
+   const auto request_context = request.GetRequestContext();
+   if (request.GetMode() == network::mojom::RequestMode::kNoCors) {
+     SECURITY_CHECK(cors::IsNoCorsAllowedContext(request_context));
+@@ -295,6 +309,8 @@
+ }
+
+ void ThreadableLoader::Detach() {
++  if (braid_owner_ && braid_client_)
++    braid_owner_->Refuse("detached-fetch-client");
+   fixture_receiver_.reset();
+   Resource* resource = GetResource();
+   if (!resource)
+@@ -309,7 +325,33 @@
+   }
+ }
+
++uint64_t ThreadableLoader::TakeBraidClient(uint64_t identifier) {
++  if (!braid_owner_)
++    return 0;
++  const auto original = std::exchange(braid_client_, 0);
++  if (!original || original != identifier) {
++    braid_owner_->Refuse("fetch-client-request-mismatch");
++    return 0;
++  }
++  return original;
++}
++
++void ThreadableLoader::ReturnBraidClient(uint64_t identifier, const char* phase) {
++  if (!identifier)
++    return;
++  if (execution_context_->IsContextDestroyed() ||
++      braid_owner_ != BraidProducerStream::From(execution_context_.Get())) {
++    braid_owner_->Refuse("fetch-client-original-lost");
++    return;
++  }
++  braid_owner_->Resource(identifier, phase);
++}
++
+ void ThreadableLoader::Clear() {
++  if (braid_client_) {
++    braid_owner_->Refuse("fetch-client-cleared-without-return");
++    braid_client_ = 0;
++  }
+   fixture_receiver_.reset();
+   client_ = nullptr;
+   timeout_timer_.Stop();
+@@ -339,9 +381,11 @@
+   // Tells the client that a redirect was received but not followed (for an
+   // unknown reason).
+   ThreadableLoaderClient* client = client_;
++  const auto original = TakeBraidClient(braid_client_);
+   Clear();
+   uint64_t identifier = 0;  // We don't have an inspector id here.
+   client->DidFailRedirectCheck(identifier);
++  ReturnBraidClient(original, "client-redirect-blocked");
+ }
+
+ void ThreadableLoader::DataSent(Resource* resource,
+@@ -371,6 +415,8 @@
+   DCHECK_EQ(resource, GetResource());
+
+   checker_.DidDownloadToBlob();
++  if (braid_owner_)
++    braid_owner_->Refuse("untracked-response-blob-consumer");
+   client_->DidDownloadToBlob(std::move(blob));
+ }
+
+@@ -407,6 +453,10 @@
+   DCHECK_EQ(resource, GetResource());
+
+   checker_.ResponseBodyReceived();
++  // The recipient can retain this BytesConsumer after DidFinishLoading. A
++  // normal loader return does not prove the body reader and its work ended.
++  if (braid_owner_)
++    braid_owner_->Refuse("untracked-response-body-consumer");
+   if(fixture_receiver_)fixture_receiver_->pipe->Body(IdentifiersFactory::SubresourceRequestId(resource->InspectorId()));
+   client_->DidStartLoadingResponseBody(body);
+ }
+@@ -449,8 +499,10 @@
+   Persistent<Resource> protect = GetResource();
+   auto original=std::move(fixture_receiver_);
+   auto key=original?IdentifiersFactory::SubresourceRequestId(resource->InspectorId()):String();
++  const auto consumer = TakeBraidClient(resource->InspectorId());
+   Clear();
+   client->DidFinishLoading(resource->InspectorId());
++  ReturnBraidClient(consumer, "client-finished");
+   if(original){original->returned_key=key;original->returned=true;OriginalReceiver::MaybeReport(original);}
+
+
+@@ -477,8 +529,11 @@
+   if (resource)
+     resource->SetResponseType(network::mojom::FetchResponseType::kError);
+   ThreadableLoaderClient* client = client_;
++  const auto consumer = TakeBraidClient(resource->InspectorId());
++  const bool canceled = error.IsCancellation();
+   Clear();
+   client->DidFail(resource->InspectorId(), error);
++  ReturnBraidClient(consumer, canceled ? "client-canceled" : "client-failed");
+ }
+
+ void ThreadableLoader::Trace(Visitor* visitor) const {
+--- a/third_party/blink/renderer/core/loader/threadable_loader.h
++++ b/third_party/blink/renderer/core/loader/threadable_loader.h
+@@ -32,6 +32,8 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_LOADER_THREADABLE_LOADER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_LOADER_THREADABLE_LOADER_H_
+
++#include <memory>
++
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "services/network/public/mojom/fetch_api.mojom-blink.h"
+@@ -49,6 +51,7 @@
+
+ namespace blink {
+
++class BraidProducerStream;
+ class ExecutionContext;
+ class ResourceRequest;
+ class ThreadableLoaderClient;
+@@ -132,6 +135,8 @@
+
+  private:
+   void Clear();
++  uint64_t TakeBraidClient(uint64_t identifier);
++  void ReturnBraidClient(uint64_t identifier, const char* phase);
+
+   void DidTimeout(TimerBase*);
+
+@@ -159,6 +164,8 @@
+   const ResourceLoaderOptions resource_loader_options_;
+
+   Member<ThreadableLoaderClient> client_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
++  uint64_t braid_client_ = 0;
+   struct OriginalReceiver;
+   std::shared_ptr<OriginalReceiver> fixture_receiver_;
+   Member<ExecutionContext> execution_context_;
+--- a/third_party/blink/renderer/core/messaging/message_port.cc
++++ b/third_party/blink/renderer/core/messaging/message_port.cc
+@@ -25,6 +25,7 @@
+  */
+
+ #include "third_party/blink/renderer/core/messaging/message_port.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
+ #include <memory>
+ #include <optional>
+@@ -199,6 +200,8 @@
+     }
+   }
+
++  if (auto stream = BraidProducerStream::From(GetExecutionContext()))
++    stream->Refuse("untracked-port-delivery");
+   mojo::Message mojo_message =
+       mojom::blink::TransferableMessage::WrapAsMessage(std::move(msg));
+   if (auto* tracker =
+@@ -393,6 +396,7 @@
+
+ bool MessagePort::Accept(mojo::Message* mojo_message) {
+   TRACE_EVENT0("blink", "MessagePort::Accept");
++  BraidProducerStream::RefuseFrom(GetExecutionContext(), "untracked-port-delivery");
+
+   BlinkTransferableMessage message;
+   if (!mojom::blink::TransferableMessage::DeserializeFromMessage(
+--- a/third_party/blink/renderer/modules/indexeddb/idb_factory.cc
++++ b/third_party/blink/renderer/modules/indexeddb/idb_factory.cc
+@@ -27,6 +27,7 @@
+  */
+
+ #include "third_party/blink/renderer/modules/indexeddb/idb_factory.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/task_attribution_tracker.h"
+
+ #include <limits>
+@@ -168,6 +169,7 @@
+     return resolver->Promise();
+   }
+
++  BraidProducerStream::RefuseFrom(context, "untracked-database-request");
+   AllowIndexedDB(BindOnce(&IDBFactory::GetDatabaseInfoImpl,
+                           WrapPersistent(weak_factory_.GetWeakCell()),
+                           WrapPersistent(resolver)));
+@@ -235,6 +237,7 @@
+
+   DCHECK(context->IsContextThread());
+
++  BraidProducerStream::RefuseFrom(context, "untracked-database-request");
+   AllowIndexedDB(blink::BindOnce(&IDBFactory::GetDatabaseInfoForDevToolsHelper,
+                                  WrapPersistent(weak_factory_.GetWeakCell()),
+                                  std::move(callback)));
+@@ -294,6 +297,8 @@
+
+   // The browser's connection coordinator can hold this request after the
+   // calling script has returned, including when no JS promise was created.
++  if (auto stream = BraidProducerStream::From(context))
++    stream->Refuse("untracked-database-request");
+   if (auto* tracker = scheduler::TaskAttributionTracker::From(context->GetIsolate())) {
+     tracker->NoteFixturePublication(4);
+   }
+@@ -470,6 +475,7 @@
+     UseCounter::Count(context, WebFeature::kFileAccessedDatabase);
+   }
+
++  BraidProducerStream::RefuseFrom(context, "untracked-database-request");
+   auto* request = MakeGarbageCollected<IDBOpenDBRequest>(
+       script_state, this, name,
+       /*callbacks_receiver=*/mojo::NullAssociatedReceiver(),

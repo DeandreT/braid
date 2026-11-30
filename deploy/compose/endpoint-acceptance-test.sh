@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local acceptance of the packaged mapping endpoint (docs/hosted-acceptance.md). It runs the hosted
 # acceptance (acceptance-test.sh) with this script as its follow-on stage. The stage takes the build the
-# browser flows completed, qualifies it and activates a release with the release tool, grants one machine
+# browser flows completed for each of two revisions, qualifies them and activates releases, grants one machine
 # caller with Braid.DatabaseTool, and starts the endpoint from compose.endpoint.yml. BRAID_ENDPOINT_ACCEPTANCE_RUNTIME
 # selects its compiled runtime: service (the default, the hosted shape through the run's Ferrule service, with
 # no Docker socket) or docker (local only). It then calls the endpoint with app-only tokens from the run's
@@ -13,8 +13,37 @@ set -euo pipefail
 
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 compose_directory=$repository/deploy/compose
+# shellcheck source=acceptance-lifecycle.sh
+source "$compose_directory/acceptance-lifecycle.sh"
 
 if [[ ${BRAID_ENDPOINT_ACCEPTANCE_RUN:-} != stage ]]; then
+  unset BRAID_ENDPOINT_ACCEPTANCE_MANIFEST BRAID_ENDPOINT_LOCAL_MANIFEST
+  destination=
+  if (($#)); then
+    if [[ $# == 2 && $1 == --manifest && -f $2 ]]; then
+      BRAID_ENDPOINT_ACCEPTANCE_MANIFEST=$(realpath -- "$2")
+      export BRAID_ENDPOINT_ACCEPTANCE_MANIFEST
+      python3 -B "$repository/deploy/release/manifest.py" validate "$BRAID_ENDPOINT_ACCEPTANCE_MANIFEST"
+      jq -e '.ferrule | type == "object"' "$BRAID_ENDPOINT_ACCEPTANCE_MANIFEST" >/dev/null
+      jq -e --slurpfile example "$repository/deploy/release/release-manifest.example.json" \
+        '. != $example[0]' "$BRAID_ENDPOINT_ACCEPTANCE_MANIFEST" >/dev/null || { echo 'The example is not measured input.' >&2; exit 2; }
+      manifest_image() { jq -er --arg role "$1" '.images[$role]' "$BRAID_ENDPOINT_ACCEPTANCE_MANIFEST"; }
+      BRAID_IMAGE=$(manifest_image server)
+      BRAID_EDGE_IMAGE=$(manifest_image edge)
+      BRAID_WORKER_IMAGE=$(manifest_image worker)
+      BRAID_ENDPOINT_IMAGE=$(manifest_image mappingEndpoint)
+      BRAID_FERRULE_SERVICE_IMAGE=$(manifest_image ferruleService)
+      export BRAID_IMAGE BRAID_EDGE_IMAGE BRAID_WORKER_IMAGE BRAID_ENDPOINT_IMAGE BRAID_FERRULE_SERVICE_IMAGE
+    elif [[ $# == 2 && $1 == --local-manifest && ! -e $2 && ! -L $2 && -d $(dirname -- "$2") ]]; then
+      destination=$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")
+    else
+      echo 'Usage: endpoint-acceptance-test.sh [--manifest measured.json | --local-manifest NEW.json]' >&2
+      exit 2
+    fi
+    export BRAID_ENDPOINT_ACCEPTANCE_RUNTIME=service BRAID_ACCEPTANCE_MODEL_FIXTURE=true DOCKER_DEFAULT_PLATFORM=linux/amd64
+  fi
+  [[ -z ${BRAID_ACCEPTANCE_HOLD:-} && ${BRAID_ACCEPTANCE_STAGE_ONLY:-false} == false ]] ||
+    { echo 'Endpoint acceptance requires the browser builds and the endpoint stage.' >&2; exit 2; }
   export BRAID_ENDPOINT_ACCEPTANCE_RUNTIME=${BRAID_ENDPOINT_ACCEPTANCE_RUNTIME:-service}
   [[ $BRAID_ENDPOINT_ACCEPTANCE_RUNTIME =~ ^(service|docker)$ ]] ||
     { echo 'FAILED: BRAID_ENDPOINT_ACCEPTANCE_RUNTIME must be service or docker' >&2; exit 1; }
@@ -35,11 +64,13 @@ if [[ ${BRAID_ENDPOINT_ACCEPTANCE_RUN:-} != stage ]]; then
     BRAID_ENDPOINT_ACCEPTANCE_EXPIRING_CLIENT BRAID_ENDPOINT_ACCEPTANCE_EXPIRING_SECRET BRAID_ACCEPTANCE_MACHINE_CLIENTS \
     BRAID_ENDPOINT_ENTRA_AUDIENCE
   export BRAID_ENDPOINT_ACCEPTANCE_RUN=stage BRAID_ACCEPTANCE_STAGE=$compose_directory/endpoint-acceptance-test.sh
+  if [[ -n $destination ]]; then
+    run_with_local_manifest "$destination" "$compose_directory/acceptance-test.sh"
+    exit $?
+  fi
   exec "$compose_directory/acceptance-test.sh"
 fi
-
-# shellcheck source=acceptance-lifecycle.sh
-source "$compose_directory/acceptance-lifecycle.sh"
+[[ $# == 0 ]] || { echo 'The endpoint follow-on stage takes no arguments.' >&2; exit 2; }
 
 # The follow-on stage, inside the hosted acceptance run: its stack, environment and private directory.
 for setting in BRAID_ACCEPTANCE_WORK BRAID_ACCEPTANCE_COMPOSE_PROJECT BRAID_ACCEPTANCE_COMPOSE_FILES BRAID_ACCEPTANCE_PRINCIPAL_ID \
@@ -70,7 +101,7 @@ compose() {
 # Every step is attempted. A failed step fails the stage, and so does any runtime container that had to
 # be removed here or earlier: settlement keeps its evidence but never turns the run into a pass.
 cleanup() {
-  local status=$? cleanup_status=0
+  local status=$? cleanup_status=0 containers
   set +e
   acceptance_result "$status"
   status=$?
@@ -79,7 +110,12 @@ cleanup() {
     mkdir -p "$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project" &&
       compose logs --no-color --timestamps endpoint >"$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project/endpoint.log" 2>&1
   fi
-  if [[ -n $(compose ps --all --quiet endpoint 2>/dev/null) ]]; then
+  # Early failures can precede endpoint parameter generation. The project and
+  # service labels identify the same containers without rendering the stack.
+  if ! containers=$(docker ps --all --quiet --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.service=endpoint); then
+    cleanup_status=1
+  elif [[ -n $containers ]]; then
     compose rm --stop --force endpoint >/dev/null 2>&1 || cleanup_status=1
   fi
   if [[ -n $runtime_image ]]; then
@@ -99,24 +135,20 @@ fail() {
   exit 1
 }
 
-build() {
-  local tag=$1
-  shift
-  echo "Building $tag"
-  docker build --quiet --tag "$tag" "$@" >/dev/null
-  built_images+=("$tag")
-}
-
 if [[ $runtime == service ]]; then
+  if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
+    verify_endpoint_images browser-finish || fail 'browser stack changed before endpoint stage'
+  fi
   # The hosted shape: the endpoint image without a Docker CLI, executing through the run's Ferrule service.
   if [[ -z ${BRAID_ENDPOINT_IMAGE:-} ]]; then
-    build "braid-mapping-endpoint:$project" --file "$repository/deploy/container/Dockerfile" --target braid-mapping-endpoint "$repository"
+    build "braid-mapping-endpoint:$project" --file "$BRAID_ACCEPTANCE_PRODUCT_SOURCE/deploy/container/Dockerfile" \
+      --target braid-mapping-endpoint "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
     export BRAID_ENDPOINT_IMAGE=braid-mapping-endpoint:$project
   fi
   # The execution identity the target registers, measured from the trusted local service image.
   docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
     --label "com.docker.compose.project=$project" --tmpfs /tmp:size=256m,mode=1777 \
-    --memory 3g --pids-limit 256 "$BRAID_FERRULE_SERVICE_IMAGE" runtime-identity >"$work/runtime-identity.json" ||
+    --memory 3g --pids-limit 256 "$BRAID_ACCEPTANCE_FERRULE_CONFIG" runtime-identity >"$work/runtime-identity.json" ||
     fail 'service runtime identity'
   BRAID_COMPILED_RUNTIME_IMAGE=$(bun -e '
     const value = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
@@ -143,7 +175,7 @@ else
     native=${BRAID_FERRULE_NATIVE_IMAGE:-braid-ferrule-native:$project}
     docker image inspect "$native" >/dev/null 2>&1 ||
       fail 'set BRAID_FERRULE_NATIVE_IMAGE or BRAID_COMPILED_RUNTIME_IMAGE when the service image is supplied'
-    container=$(docker create "$native")
+    container=$(docker create --label "com.docker.compose.project=$project" "$native")
     docker cp "$container:/ferrule-host" "$work/ferrule-host" >/dev/null
     docker rm "$container" >/dev/null
     native_digest=$(sha256sum "$work/ferrule-host" | cut -d' ' -f1)
@@ -162,29 +194,41 @@ else
   [[ $BRAID_COMPILED_RUNTIME_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'the compiled runtime image ID'
   runtime_image=$BRAID_COMPILED_RUNTIME_IMAGE
   export BRAID_COMPILED_RUNTIME_IMAGE
-  [[ -z $(runtime_containers "$project") ]] || fail 'compiled-runtime containers exist before the stage'
+  remaining=$(runtime_containers "$project") || fail 'initial compiled-runtime inventory'
+  [[ -z $remaining ]] || fail 'compiled-runtime containers exist before the stage'
 fi
 
-# The build the browser flows completed, read from the database only to name it.
+# The browser selected two builds on different revisions of this mapping. Independently
+# read their stored provenance and require the very same registered environment.
 sql() {
-  compose exec -T postgres psql -U postgres -d braid -At -c "$1"
+  compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d braid -At -F ' ' -c "$1"
 }
-mapfile -t builds < <(sql "SELECT a.project_id||' '||a.mapping_id||' '||a.build_id||' '||a.revision_id||' '||a.environment_id||' '||a.environment_version||' '||r.artifact_digest
-  FROM braid.build_runs r JOIN braid.build_approvals a USING (organization_id,build_id)
-  WHERE r.state='succeeded' AND r.organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND r.actor_id='$principal'")
-((${#builds[@]} == 1)) || fail "expected one completed build, found ${#builds[@]}"
-read -r project_id mapping_id build_id revision_id environment_id environment_version artifact_digest <<<"${builds[0]}"
-# The builds compiled through the Ferrule service name its combined compiler identity, which the run
-# also measured from the service image before the stack started.
 BRAID_ENDPOINT_COMPILER_IDENTITY=sha256:$(printf 'braid.compiler-identity.v1\nnative=%s\ntoolchain=%s\n' \
   "$BRAID_FERRULE_SERVICE_IDENTITY" "$BRAID_FERRULE_COMPILE_TOOLCHAIN" | sha256sum | cut -d' ' -f1)
 [[ $(bun -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).build))' \
   "$BRAID_ACCEPTANCE_WORK/compiler-identity.json") == "$BRAID_ENDPOINT_COMPILER_IDENTITY" ]] ||
   fail 'the measured compiler identity differs from the combined service identity'
-[[ $(sql "SELECT count(*) FROM braid.build_approvals WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND build_id='$build_id'
-  AND position('$BRAID_ENDPOINT_COMPILER_IDENTITY' in convert_from(intent_body,'UTF8'))>0") == 1 ]] ||
-  fail 'the completed build does not name the service compiler identity'
-echo "ok - completed build $build_id of revision $revision_id with artifact $artifact_digest"
+mapfile -t build_ids <"$BRAID_ACCEPTANCE_WORK/endpoint-build-ids"
+((${#build_ids[@]} == 2)) && [[ ${build_ids[0]} != "${build_ids[1]}" ]] || fail 'expected two distinct browser builds'
+uuid_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+revision_ids=() artifact_digests=() intent_digests=() order_fields=(orderId orderNumber)
+for i in 0 1; do
+  [[ ${build_ids[i]} =~ $uuid_pattern ]] || fail 'invalid browser build ID'
+  row=$(sql "SELECT a.project_id,a.mapping_id,a.environment_id,a.environment_version,a.revision_id,r.artifact_digest,r.intent_digest
+    FROM braid.build_runs r JOIN braid.build_approvals a USING (organization_id,build_id)
+    WHERE r.state='succeeded' AND r.organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND r.actor_id='$principal'
+      AND a.build_id='${build_ids[i]}' AND convert_from(a.intent_body,'UTF8')::jsonb->>'engineBuild'='$BRAID_ENDPOINT_COMPILER_IDENTITY'")
+  read -r project_id mapping_id environment_id environment_version revision digest intent <<<"$row"
+  [[ $revision =~ $uuid_pattern && $digest =~ ^[0-9a-f]{64}$ && $intent =~ ^[0-9a-f]{64}$ ]] ||
+    fail 'missing successful build with the measured compiler'
+  scope_key="$project_id $mapping_id $environment_id $environment_version"
+  [[ $i == 0 || $scope_key == "$first_scope" ]] || fail 'builds do not share a target scope'
+  first_scope=$scope_key
+  revision_ids+=("$revision") artifact_digests+=("$digest") intent_digests+=("$intent")
+  echo "ok - completed build ${build_ids[i]} of revision $revision with artifact $digest"
+done
+[[ ${revision_ids[0]} != "${revision_ids[1]}" && ${artifact_digests[0]} != "${artifact_digests[1]}" ]] ||
+  fail 'rollback requires different revisions and artifacts'
 
 uuid() { cat /proc/sys/kernel/random/uuid; }
 target_id=$(uuid)
@@ -192,8 +236,10 @@ export BRAID_ENDPOINT_COMPILER_IDENTITY BRAID_ENDPOINT_ORGANIZATION_ID=$BRAID_SE
   BRAID_ENDPOINT_MAPPING_ID=$mapping_id BRAID_ENDPOINT_ENVIRONMENT_ID=$environment_id \
   BRAID_ENDPOINT_ENVIRONMENT_VERSION=$environment_version BRAID_ENDPOINT_TARGET_ID=$target_id \
   BRAID_ENDPOINT_ENTRA_TENANT_ID=$BRAID_ENTRA_TENANT_ID BRAID_ENDPOINT_PORT=0 BRAID_ENDPOINT_CONCURRENCY=2
-BRAID_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
-export BRAID_DOCKER_GID
+if [[ $runtime == docker ]]; then
+  BRAID_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+  export BRAID_DOCKER_GID
+fi
 compose config --quiet || fail 'endpoint stack configuration'
 if [[ $runtime == service ]]; then
   # Every service replica restarts with the execute profile enabled and the endpoint's pin admitted.
@@ -222,53 +268,64 @@ target=("${scope[@]}" "$environment_id" "$environment_version" "$target_id")
 # Qualification replays the build's saved regression evidence through the compiled runtime. Only an
 # unavailable runtime that left no container behind is tried again with the same qualification ID; any
 # other failure, including unconfirmed runtime cleanup, fails the run after settling its containers.
-qualification=$(uuid)
-for attempt in 1 2 3; do
-  if compose run --rm --no-deps -T endpoint-release qualify-build "${scope[@]}" "$build_id" "$qualification" \
-    >"$work/qualify.json" 2>"$work/qualify.err"; then
-    break
-  fi
-  if ((attempt < 3)) && [[ $(field qualify outcome 2>/dev/null) == unavailable && -z $(runtime_containers "$project") ]]; then
-    continue
-  fi
-  cat "$work/qualify.json" "$work/qualify.err" >&2
-  settle "$project" 'failed qualification attempt' || true
-  fail 'qualify-build'
+qualifications=()
+for i in 0 1; do
+  qualification=$(uuid)
+  for attempt in 1 2 3; do
+    if compose run --rm --no-deps -T endpoint-release qualify-build "${scope[@]}" "${build_ids[i]}" "$qualification" \
+      >"$work/qualify.json" 2>"$work/qualify.err"; then
+      break
+    fi
+    remaining=$(runtime_containers "$project") || fail 'runtime inventory after failed qualification'
+    if ((attempt < 3)) && [[ $(field qualify outcome 2>/dev/null) == unavailable && -z $remaining ]]; then
+      continue
+    fi
+    cat "$work/qualify.json" "$work/qualify.err" >&2
+    settle "$project" 'failed qualification attempt' || true
+    fail 'qualify-build'
+  done
+  expect qualify qualified
+  [[ $(field qualify qualificationId) == "$qualification" && $(field qualify buildId) == "${build_ids[i]}" &&
+     $(field qualify artifactSha256) == "${artifact_digests[i]}" && $(field qualify runtimeImage) == "$BRAID_COMPILED_RUNTIME_IMAGE" ]] ||
+    fail 'qualification provenance'
+  qualifications+=("$qualification")
+  echo "ok - qualification=$qualification build=${build_ids[i]} artifact=${artifact_digests[i]} runtime=$BRAID_COMPILED_RUNTIME_IMAGE"
 done
-expect qualify qualified
-[[ $(field qualify qualificationId) == "$qualification" && $(field qualify buildId) == "$build_id" &&
-   $(field qualify artifactSha256) == "$artifact_digest" && $(field qualify runtimeImage) == "$BRAID_COMPILED_RUNTIME_IMAGE" ]] ||
-  fail 'qualification provenance'
 operator endpoint-release register register-release-target "${target[@]}"
 expect register registered
 first_release=$(uuid)
-operator endpoint-release activate-first activate-release "${target[@]}" "$first_release" "$qualification" none
+operator endpoint-release activate-first activate-release "${target[@]}" "$first_release" "${qualifications[0]}" none
 expect activate-first activated
 grant=$(uuid)
 operator endpoint-grants grant grant-machine-invocation "${target[@]}" "$grant" "$BRAID_ENTRA_TENANT_ID" \
   "$BRAID_ENDPOINT_ACCEPTANCE_CALLER_OBJECT"
 expect grant granted
-echo 'ok - the build qualified in the compiled runtime; target registered, release activated, one caller granted'
+echo "ok - target=$target_id firstRelease=$first_release grant=$grant tenant=$BRAID_ENTRA_TENANT_ID caller=$BRAID_ENDPOINT_ACCEPTANCE_CALLER_OBJECT application=$BRAID_ENDPOINT_ACCEPTANCE_CALLER_CLIENT"
+echo 'ok - both builds qualified in the compiled runtime; target registered, first release activated, one caller granted'
 
-echo 'Starting the endpoint'
-compose up --detach --wait --wait-timeout 300 --no-deps endpoint >/dev/null 2>"$work/up.log" ||
-  { tail -n 20 "$work/up.log" >&2; compose logs --no-color endpoint 2>&1 | tail -n 20 >&2; fail 'endpoint start'; }
-endpoint=$(compose ps --quiet endpoint)
-[[ $(docker inspect --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$endpoint") == \
-  '1654:1654 true [ALL] [no-new-privileges:true]' ]] || fail 'endpoint container hardening'
-[[ $(docker inspect --format '{{.State.Health.Status}}' "$endpoint") == healthy ]] || fail 'endpoint health'
-compose logs --no-color endpoint >"$work/endpoint.log" 2>&1
-grep -q 'BraidMappingEndpointReady' "$work/endpoint.log" || fail 'endpoint readiness line'
+start_endpoint() {
+  compose up --detach --wait --wait-timeout 300 --no-deps "$@" endpoint >/dev/null 2>"$work/up.log" ||
+    { tail -n 20 "$work/up.log" >&2; compose logs --no-color endpoint 2>&1 | tail -n 20 >&2; fail 'endpoint start'; }
+  endpoint=$(compose ps --quiet endpoint)
+  [[ $(docker inspect --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' "$endpoint") == \
+    '1654:1654 true [ALL] [no-new-privileges:true]' ]] || fail 'endpoint container hardening'
+  [[ $(docker inspect --format '{{.State.Health.Status}}' "$endpoint") == healthy ]] || fail 'endpoint health'
+  compose logs --no-color endpoint >"$work/endpoint.log" 2>&1
+  grep -q 'BraidMappingEndpointReady' "$work/endpoint.log" || fail 'endpoint readiness line'
+  port=$(compose port endpoint 8080 | cut -d: -f2)
+}
+start_endpoint
+if [[ -n ${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-}${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+  inputs=(--runtime-identity "$work/runtime-identity.json")
+  if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
+    inputs+=(--local-manifest "$BRAID_ACCEPTANCE_WORK/measured-endpoint.json")
+  fi
+  verify_endpoint_images endpoint-start "${inputs[@]}" || fail 'measured running image provenance'
+fi
 if [[ $runtime == service ]]; then
-  # The hosted shape: no container of the stack, the endpoint included, receives the Docker socket.
-  for container in $(compose ps --all --quiet); do
-    if docker inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$container" | grep -q 'docker.sock'; then
-      fail 'a stack container mounts the Docker socket'
-    fi
-  done
+  verify_socket_free_stack || fail 'no Docker socket in the hosted stack'
   echo 'ok - no container mounts the Docker socket'
 fi
-port=$(compose port endpoint 8080 | cut -d: -f2)
 echo 'ok - the endpoint is healthy, non-root, read-only and holds no capability'
 
 # App-only tokens from the run's issuer through its client-credentials grant, kept as private header files.
@@ -327,11 +384,23 @@ call() {
 }
 # Compare with independent identities and output bytes, then log just the checked provenance.
 completed() {
-  local name=$1 release=$2 replayed=$3
+  local name=$1 release=$2 replayed=$3 i=$4 clock bytes digest
   [[ $status == 200 ]] || fail "$name answered $status"
   bun "$repository/tools/hosted-acceptance/endpoint-response.mjs" "$work/$name.body" "$work/$name.headers" \
-    "$last_request" "$release" "$build_id" "$revision_id" "$artifact_digest" "$replayed" || fail "$name response"
-  echo "ok - $name request=$last_request release=$release build=$build_id revision=$revision_id artifact=$artifact_digest replayed=$replayed"
+    "$last_request" "$release" "${build_ids[i]}" "${revision_ids[i]}" "${artifact_digests[i]}" "$replayed" "${order_fields[i]}" ||
+    fail "$name response"
+  clock=$(bun -e 'process.stdout.write(JSON.parse(await Bun.file(process.argv[1]).text()).currentDateTime)' "$work/$name.body")
+  bytes=$(wc -c <"$work/$name.body")
+  digest=$(sha256sum "$work/$name.body" | cut -d' ' -f1)
+  [[ $(sql "SELECT count(*) FROM braid.machine_invocation_audit
+    WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID' AND target_id='$target_id' AND request_id='$last_request'
+    AND kind='completed' AND outcome='completed' AND provider='entra' AND tenant_id='$BRAID_ENTRA_TENANT_ID'
+    AND object_id='$BRAID_ENDPOINT_ACCEPTANCE_CALLER_OBJECT' AND application_id='$BRAID_ENDPOINT_ACCEPTANCE_CALLER_CLIENT'
+    AND grant_id='$grant' AND release_id='$release' AND qualification_id='${qualifications[i]}'
+    AND build_id='${build_ids[i]}' AND revision_id='${revision_ids[i]}' AND artifact_digest='${artifact_digests[i]}'
+    AND build_intent_digest='${intent_digests[i]}' AND runtime_image='$BRAID_COMPILED_RUNTIME_IMAGE'
+    AND clock='$clock' AND output_digest='$digest' AND output_bytes=$bytes") == 1 ]] || fail "$name ledger provenance"
+  echo "ok - $name request=$last_request release=$release build=${build_ids[i]} revision=${revision_ids[i]} artifact=${artifact_digests[i]} replayed=$replayed ledger=$digest"
 }
 refused() {
   local name=$1 expected=$2 outcome=$3
@@ -346,32 +415,28 @@ audit() {
 
 first_request=$(uuid)
 call first "$first_request" caller
-completed first "$first_release" false
+completed first "$first_release" false 0
 recorded=$(audit "$first_request")
-[[ $(sql "SELECT count(*) FROM braid.machine_invocation_audit WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
-  AND target_id='$target_id' AND request_id='$first_request' AND kind='completed' AND release_id='$first_release'
-  AND qualification_id='$qualification' AND build_id='$build_id' AND revision_id='$revision_id' AND artifact_digest='$artifact_digest'") == 1 ]] ||
-  fail 'the completed invocation has no matching ledger provenance'
 call retry "$first_request" caller
-completed retry "$first_release" true
+completed retry "$first_release" true 0
 cmp -s "$work/first.body" "$work/retry.body" || fail 'the retry returned different bytes'
 [[ $(audit "$first_request") == "$recorded" ]] || fail 'the retry ran the call again'
 echo 'ok - a call completed, and its retry replayed the original bytes without running again'
 
 second_release=$(uuid)
-operator endpoint-release activate-second activate-release "${target[@]}" "$second_release" "$qualification" "$first_release"
+operator endpoint-release activate-second activate-release "${target[@]}" "$second_release" "${qualifications[1]}" "$first_release"
 expect activate-second activated
 call second "$(uuid)" caller
-completed second "$second_release" false
+completed second "$second_release" false 1
 rollback_release=$(uuid)
 operator endpoint-release rollback rollback-release "${target[@]}" "$rollback_release" "$first_release" "$second_release"
 expect rollback activated
 [[ $(sql "SELECT count(*) FROM braid.local_releases WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
   AND target_id='$target_id' AND release_id='$rollback_release' AND rollback_of_id='$first_release'
-  AND qualification_id='$qualification' AND phase='active'") == 1 ]] || fail 'rollback source or qualification'
+  AND qualification_id='${qualifications[0]}' AND phase='active'") == 1 ]] || fail 'rollback source or qualification'
 call rolled-back "$(uuid)" caller
-completed rolled-back "$rollback_release" false
-echo 'ok - a new activation, then a rollback to the first release, each served the next call'
+completed rolled-back "$rollback_release" false 0
+echo 'ok - the second release served orderNumber; rollback restored the first artifact and orderId'
 
 # Refusal must be the release tool's domain outcome, not a failed Compose invocation.
 refused_release=$(uuid)
@@ -381,7 +446,7 @@ compose run --rm --no-deps -T endpoint-release activate-release "${target[@]}" "
 [[ $result == 3 && $(field activate-unqualified releaseId) == "$refused_release" ]] || fail 'unqualified release exit or identity'
 expect activate-unqualified refused
 call after-refused-activation "$(uuid)" caller
-completed after-refused-activation "$rollback_release" false
+completed after-refused-activation "$rollback_release" false 0
 
 # Try the same packaged service as an unpublished one-off candidate; it must reject the invalid setting.
 # Bound a regression that starts serving instead of exiting. This is local startup, not an ingress rollout.
@@ -393,42 +458,59 @@ timeout 90s docker compose --project-name "$project" "${files[@]}" --profile ope
 [[ $(compose ps --quiet endpoint) == "$endpoint" && $(docker inspect --format '{{.State.Health.Status}}' "$endpoint") == healthy ]] ||
   fail 'previous endpoint is not still healthy'
 call after-failed-candidate "$(uuid)" caller
-completed after-failed-candidate "$rollback_release" false
+completed after-failed-candidate "$rollback_release" false 0
+previous=$endpoint
+previous_image=$(docker inspect --format '{{.Image}}' "$previous")
+start_endpoint --force-recreate
+[[ $endpoint != "$previous" && $(docker inspect --format '{{.Image}}' "$endpoint") == "$previous_image" ]] ||
+  fail 'corrected deployment did not replace the endpoint with the checked image'
+if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
+  verify_endpoint_images endpoint-replacement || fail 'replacement stack image provenance'
+fi
+call after-replacement "$(uuid)" caller
+completed after-replacement "$rollback_release" false 0
 call replay-after-rollback "$first_request" caller
-completed replay-after-rollback "$first_release" true
+completed replay-after-rollback "$first_release" true 0
 cmp -s "$work/first.body" "$work/replay-after-rollback.body" && [[ $(audit "$first_request") == "$recorded" ]] ||
   fail 'post-rollback replay changed the recorded result or audit'
 
 call wrong-audience "$(uuid)" foreign
 refused wrong-audience 401 unauthorized
+[[ $(audit "$last_request") == 0 ]] || fail 'foreign audience reached the ledger'
 grep -qi '^www-authenticate: bearer' "$work/wrong-audience.headers" || fail 'bearer challenge'
 token expiring "$BRAID_ENDPOINT_ACCEPTANCE_EXPIRING_CLIENT" "$BRAID_ENDPOINT_ACCEPTANCE_EXPIRING_SECRET" "$BRAID_ENDPOINT_ENTRA_AUDIENCE"
 sleep 4
 call expired "$(uuid)" expiring
 refused expired 401 unauthorized
+[[ $(audit "$last_request") == 0 ]] || fail 'expired credential reached the ledger'
 echo 'ok - expired and wrong-audience tokens were refused'
 
 operator endpoint-grants revoke revoke-machine-invocation "${target[@]}" "$grant"
 expect revoke revoked
+[[ $(sql "SELECT count(*) FROM braid.invocation_grants WHERE organization_id='$BRAID_SESSION_ORGANIZATION_ID'
+  AND project_id='$project_id' AND mapping_id='$mapping_id' AND target_id='$target_id' AND grant_id='$grant'
+  AND tenant_id='$BRAID_ENTRA_TENANT_ID' AND object_id='$BRAID_ENDPOINT_ACCEPTANCE_CALLER_OBJECT'
+  AND granted_by='$principal' AND revoked_by='$principal' AND revoked_at IS NOT NULL") == 1 ]] || fail 'revocation provenance'
 call revoked "$(uuid)" caller
 refused revoked 403 refused
+[[ $(audit "$last_request") == 0 ]] || fail 'revoked caller reached the ledger'
 call revoked-replay "$first_request" caller
 refused revoked-replay 403 refused
+[[ $(audit "$first_request") == "$recorded" ]] || fail 'revoked replay changed the audit'
 echo 'ok - after revocation the caller is refused, also for a replay of its earlier call'
 
 # A stop drains, joins the compiled runtime's work and exits 0 only once its cleanup is confirmed.
 compose stop --timeout 100 endpoint >/dev/null 2>&1 || fail 'endpoint stop'
 [[ $(docker inspect --format '{{.State.ExitCode}}' "$endpoint") == 0 ]] || fail 'endpoint stop without confirmed cleanup'
 # The stop joined every runtime container the endpoint started; any that remains is settled and fails the run.
-if [[ -n $(runtime_containers "$project") ]]; then
+remaining=$(runtime_containers "$project") || fail 'final compiled-runtime inventory'
+if [[ -n $remaining ]]; then
   settle "$project" 'after the endpoint stopped' || true
   fail 'compiled-runtime containers remained after the stop'
 fi
 if [[ $runtime == service ]]; then
   # A replica whose child cleanup was unconfirmed fails readiness; every one must still be healthy.
-  for container in $(compose ps --quiet ferrule); do
-    [[ $(docker inspect --format '{{.State.Health.Status}}' "$container") == healthy ]] || fail 'Ferrule service replica health'
-  done
+  verify_healthy_ferrule "$BRAID_FERRULE_SERVICE_REPLICAS" || fail 'Ferrule service replica inventory or health'
 fi
 compose rm --force endpoint >/dev/null 2>&1 || fail 'endpoint removal'
 compose logs --no-color issuer >"$work/issuer.log" 2>&1

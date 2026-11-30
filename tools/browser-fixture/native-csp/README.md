@@ -47,6 +47,19 @@ With the same admitted pair, environment and loopback-down namespace, run `timeo
 
 The [browser-session fence transport](browser-fence.md) binds the original document inventory and signed checkpoint across context disposal. It is refusal-only.
 
+The optional [last-target document receipt](document-receipts.md) carries one
+original Blink delegate's production and dispatch returns on a separate
+browser-owned pipe. Its control requires a genuine retirement and a signed
+terminal record from the original browser. It is not a packaged adapter.
+
+The [producer journal](producer-journal.md) follows original document and
+worker lifetimes across the browser, including browser-origin CSP reporting
+and consuming reads on bounded, unbuffered fetch responses.
+It refuses full script enrollment at the original host birth; a bounded CSP
+receipt cannot arm a clean terminal signature. Only an eligible head can use
+Chrome's original ordinary close witness. A refused run instead needs the
+specific authenticated veto and clean absence of a terminal record at EOF.
+
 For the stricter opt-in load receipt and why it cannot close a general scriptable document, see [promise and host publication](reaction-boundary.md).
 
 The [browser-origin control](browser-origin-csp.md) distinguishes Blink-local

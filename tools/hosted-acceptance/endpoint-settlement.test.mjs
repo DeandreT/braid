@@ -41,7 +41,7 @@ const fakeDocker = `#!/usr/bin/env bash
 state=$FAKE_DOCKER_STATE
 printf '%s\\n' "$*" >>"$state.calls"
 case $1 in
-  ps) [[ "$*" == "ps --all --quiet --filter label=io.braid.acceptance.run=$FAKE_RUN" ]] || exit 9; cat "$state" ;;
+  ps) [[ "$*" == "ps --all --quiet --filter label=io.braid.acceptance.run=$FAKE_RUN" && -f $state ]] || exit 9; cat "$state" ;;
   inspect) printf '/braid-inspect-%s exited created=c started=s finished=f\\n' "\${@: -1}" ;;
   rm) id=\${@: -1}; [[ $id != stuck ]] || exit 1; grep -v -x -- "$id" "$state" >"$state.next" || true; mv "$state.next" "$state" ;;
   *) exit 8 ;;
@@ -88,7 +88,11 @@ function settle(containers, commands) {
       `The settlement fixture did not reach its fake Docker CLI: ${result.stderr}`,
     );
     const calls = readFileSync(`${state}.calls`, "utf8");
-    return { ...result, remaining: readFileSync(state, "utf8"), calls };
+    return {
+      ...result,
+      remaining: existsSync(state) ? readFileSync(state, "utf8") : null,
+      calls,
+    };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -136,4 +140,13 @@ test("a container that cannot be removed fails the settlement step", () => {
   const result = settle(["stuck"], "settle braid-accept-run cleanup");
   assert.equal(result.status, 1);
   assert.equal(result.remaining, "stuck\n");
+});
+
+test("a failed inventory cannot masquerade as an empty run", () => {
+  const result = settle(
+    [],
+    'rm "$FAKE_DOCKER_STATE"; settle braid-accept-run cleanup',
+  );
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.calls, /^rm /m);
 });

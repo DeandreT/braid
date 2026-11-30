@@ -1,8 +1,11 @@
 services:
   floci:
     image: floci/floci-az:0.17.0@sha256:40f1bbf1ef13569c6eacb47e565bf4cd28785ca833208dcc074910e13aec64ea
+    platform: linux/amd64
     ports:
       - "127.0.0.1:14577:4577"
+    volumes:
+      - floci-data:/app/data
     environment:
       FLOCI_AZ_STORAGE_MODE: memory
       FLOCI_AZ_PARITY: azure
@@ -10,5 +13,10 @@ services:
       FLOCI_AZ_SUBSCRIPTIONS_0__ID: 00000000-0000-4000-8000-000000000123
       FLOCI_AZ_SERVICES_ACR_MOCKED: "true"
       FLOCI_AZ_SERVICES_CONTAINER_APPS_MOCKED: "true"
+      FLOCI_AZ_SERVICES_POSTGRES_ENABLED: "true"
+      FLOCI_AZ_SERVICES_POSTGRES_MOCKED: "true"
       FLOCI_AZ_SERVICES_SERVICE_BUS_ENABLED: "false"
       FLOCI_AZ_SERVICES_EVENT_HUB_ENABLED: "false"
+
+volumes:
+  floci-data:
