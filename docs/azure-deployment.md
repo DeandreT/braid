@@ -104,6 +104,10 @@ Bicep. Copy `deploy/azure/main.example.bicepparam` to a private parameter file a
 its placeholders. Keep `deployApplication = false` for the platform step. Complete the
 [prerequisite review](#open-questions-and-limits) before running these commands.
 
+The platform deployment reads the PostgreSQL `azure.extensions` allowlist and adds
+`pg_trgm` if needed, preserving the server's other entries. If Azure doesn't return
+the current value, deployment stops before changing the allowlist.
+
 1. **Platform.** With `deployApplication = false`:
 
    ```sh
@@ -157,11 +161,12 @@ its placeholders. Keep `deployApplication = false` for the platform step. Comple
 
    Start migrations only after the provisioning execution succeeds, not merely
    after its start command returns. Follow each execution with `az containerapp job execution list` and its console logs in
-   Log Analytics. Provisioning creates the `braid` database, every restricted login,
-   the migrator's ownership and its parameter grant in one transaction and refuses to run
-   again once roles exist. PostgreSQL 16 makes a non-superuser creator an admin member of
-   each role it creates; the migrations refuse such memberships, so the job creates the
-   roles through a temporary creator role that it drops before committing.
+   Log Analytics. Provisioning creates the `braid` database if needed, then creates the
+   restricted logins, transfers ownership, installs private `pg_trgm` and grants the
+   migrator's parameter privileges in one transaction. It refuses to run again once roles
+   exist. PostgreSQL 16 makes a non-superuser creator an admin member of each role it
+   creates; the migrations refuse such memberships, so the job creates the roles through
+   a temporary creator role that it drops before committing.
 
 6. **Session key ring.** `az containerapp job start --resource-group <group> --name <name>-session-keys`
    prints `Bootstrapped` once (`ExistingKeyRingRetained` afterwards).
@@ -561,12 +566,11 @@ regenerate it after an intended change, set `BRAID_QUALIFY_UPDATE_EXPECTED=1`, t
   creates the trigger worker, organization discovery and lifecycle worker logins
   for the migration sequence without enabling those services. The optional
   creation/specification features require separate host configuration.
-- **Private search extension.** Provisioning requires `pg_trgm` to be allowed by
-  the server's extension policy. The role transaction installs it in
-  `braid_search_extensions` and removes PUBLIC schema and function privileges.
-  The DBA must be able to revoke privileges on its bootstrap-owned routines;
-  failure rolls back the role transaction rather than admitting a public
-  extension.
+- **Private search extension.** The platform deployment allowlists `pg_trgm`.
+  The database-roles job installs it in `braid_search_extensions` and removes
+  PUBLIC schema and function privileges. The DBA must be able to revoke privileges
+  on its bootstrap-owned routines. SQL errors roll back the role transaction, and
+  migration 0029 refuses to proceed if PUBLIC privileges remain.
 - **Parameter grant on Flexible Server.** Migration 0011 requires
   `GRANT SET ON PARAMETER braid.organization_id, braid.chat_principal_id TO braid_migrator`.
   Its server administrator belongs to `azure_pg_admin` but is not a superuser, and

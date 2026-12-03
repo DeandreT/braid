@@ -48,4 +48,19 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
   }
 }
 
+resource extensionAllowlist 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2024-08-01' existing = {
+  parent: server
+  name: 'azure.extensions'
+}
+
+// Read after the server is ready. The nested deployment can conditionally write
+// the setting using that value without referencing the configuration it deploys.
+module searchExtension 'postgres-search-extension.bicep' = {
+  name: 'postgres-search-extension-${uniqueString(server.id)}'
+  params: {
+    serverName: server.name
+    currentExtensions: extensionAllowlist.properties.?value ?? fail('Could not read the current PostgreSQL azure.extensions allowlist.')
+  }
+}
+
 output host string = server.properties.fullyQualifiedDomainName
