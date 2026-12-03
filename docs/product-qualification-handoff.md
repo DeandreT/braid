@@ -136,7 +136,9 @@ refused without changing the revision. A synthetic Blob must round-trip and be d
 Require both provider teardown and successful Compose cleanup.
 
 `excludedResources` names the resources omitted from direct provider submission,
-including jobs, logging, secret provisioning and file mounts. The PostgreSQL provider
+including jobs, logging, secret provisioning and file mounts. If the template
+includes the PostgreSQL `azure.extensions` configuration, the receipt lists it as
+excluded; the Floci harness does not read or update the policy. The PostgreSQL provider
 can return `publicNetworkAccess: Enabled` for a requested private network: both values
 are recorded. Neither a stored role nor a ready mocked revision proves live Entra
 identity, effective Azure RBAC, private routing, image execution or Container Apps
