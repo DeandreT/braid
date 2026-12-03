@@ -121,7 +121,7 @@ if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
         -z ${BRAID_FERRULE_SERVICE_IMAGE:-} || -z ${BRAID_ENDPOINT_IMAGE:-} ]]; then
     BRAID_ACCEPTANCE_PRODUCT_SOURCE=$work/product-source
     mkdir "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
-    git -C "$repository" archive "$BRAID_ACCEPTANCE_PRODUCT_COMMIT" | tar -xf - -C "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
+    archive_product_source "$repository" "$BRAID_ACCEPTANCE_PRODUCT_COMMIT" "$BRAID_ACCEPTANCE_PRODUCT_SOURCE"
   fi
 fi
 
@@ -179,7 +179,7 @@ if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:
     --image "server=$BRAID_IMAGE" --image "edge=$BRAID_EDGE_IMAGE" --image "worker=$BRAID_WORKER_IMAGE" \
     --image "mappingEndpoint=$BRAID_ENDPOINT_IMAGE" --image "ferruleService=$BRAID_FERRULE_SERVICE_IMAGE"
   # Keep digest-addressable input references. Freeze local tags to their Docker
-  # config IDs before any container, identity probe, browser restart or scale.
+  # image IDs before any container, identity probe, browser restart or scale.
   image_input() { jq -er --arg role "$1" '.images[$role].runAs' "$work/endpoint-image-inputs.json"; }
   BRAID_IMAGE=$(image_input server)
   BRAID_EDGE_IMAGE=$(image_input edge)

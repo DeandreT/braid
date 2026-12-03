@@ -211,6 +211,50 @@ test("a failed compose down fails the run even when label cleanup completes", ()
   assert.doesNotMatch(result.stdout, /Acceptance passed/);
 });
 
+test(
+  "the private product archive keeps files usable by non-root image users",
+  { skip: windows },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "braid-product-archive-"));
+    try {
+      const result = spawnSync(
+        bash,
+        [
+          "--noprofile",
+          "--norc",
+          "-c",
+          `
+set -euo pipefail
+source "$1"
+cd "$2"
+umask 077
+git init -q source
+git -C source config tar.umask 0022
+printf '#!/bin/sh\\n' >source/braid-entrypoint
+chmod 755 source/braid-entrypoint
+printf 'config\\n' >source/Caddyfile
+git -C source add --chmod=+x braid-entrypoint
+git -C source add Caddyfile
+tree=$(git -C source write-tree)
+mkdir -p work/product-source
+archive_product_source source "$tree" work/product-source
+[[ $(stat -c %a work) == 700 ]]
+[[ $(stat -c %a work/product-source/braid-entrypoint) == 755 ]]
+[[ $(stat -c %a work/product-source/Caddyfile) == 644 ]]
+`,
+          "product-archive",
+          bashPath(helper),
+          bashPath(root),
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(result.status, 0, result.stderr);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 test("local manifest appears only after outer success and never replaces a competing destination", () => {
   const root = mkdtempSync(join(tmpdir(), "braid-manifest-promotion-"));
   try {

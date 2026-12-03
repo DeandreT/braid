@@ -41,8 +41,49 @@ class ImagesTests(unittest.TestCase):
             for role, value in inputs["images"].items():
                 self.assertEqual(value["reference"].split("@")[1], self.docs[role]["Descriptor"]["digest"])
                 self.assertEqual(value["config"], self.docs[role]["Id"])
+                self.assertEqual(value["imageId"], self.docs[role]["Id"])
                 self.assertEqual(value["runAs"], value["config"] if local else self.release["images"][role])
         self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_containerd_store_uses_the_descriptor_as_its_image_id_not_its_config(self):
+        for doc in self.docs.values():
+            descriptor = doc["Descriptor"]
+            descriptor["annotations"] = {"config.digest": doc["Id"]}
+            doc["Id"] = descriptor["digest"]
+        for local in (True, False):
+            inputs = self.prepare(local)
+            for role, value in inputs["images"].items():
+                self.assertEqual(value["imageId"], self.docs[role]["Descriptor"]["digest"])
+                self.assertEqual(value["config"], self.docs[role]["Descriptor"]["annotations"]["config.digest"])
+                self.assertEqual(value["runAs"], value["imageId"] if local else self.release["images"][role])
+        doc = self.docs["server"]
+        metadata = {"containerimage.digest": doc["Id"],
+                    "containerimage.config.digest": doc["Descriptor"]["annotations"]["config.digest"]}
+        self.assertEqual(doc["Id"], images.local_digest(doc, metadata))
+        with self.assertRaisesRegex(ValueError, "differs from this build"):
+            images.local_digest(doc, metadata | {"containerimage.config.digest": doc["Id"]})
+        doc["Descriptor"]["annotations"]["config.digest"] = doc["Id"]
+        with self.assertRaisesRegex(ValueError, "invalid image config"):
+            self.prepare(True)
+
+    def test_registry_descriptors_bind_oci_identity_without_a_buildkit_config_annotation(self):
+        for doc in self.docs.values():
+            doc["Id"] = doc["Descriptor"]["digest"]
+        for local in (True, False):
+            inputs = self.prepare(local)
+            for role, value in inputs["images"].items():
+                self.assertIsNone(value["config"])
+                self.assertEqual(value["imageId"], self.docs[role]["Id"])
+                self.assertEqual(value["runAs"], value["imageId"] if local else self.release["images"][role])
+
+        doc = self.docs["server"]
+        digest = doc["Id"]
+        self.assertEqual(images.local_digest(doc, {"containerimage.digest": digest}), digest)
+        wrong_digest = "sha256:" + "e" * 64
+        with self.assertRaisesRegex(ValueError, "OCI digest differs from this build"):
+            images.local_digest(doc, {"containerimage.digest": wrong_digest})
+        with self.assertRaisesRegex(ValueError, "requested digest differs"):
+            images.local_digest(doc, None, wrong_digest)
 
     def test_each_role_requires_its_source_label_including_for_manifest_backed_inputs(self):
         for role in self.roles:
@@ -86,9 +127,12 @@ class ImagesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a config ID"):
             images.local_digest(doc, metadata | {"containerimage.digest": doc["Id"]})
 
-    def test_each_stage_checks_each_running_config_including_every_ferrule_replica(self):
+    def test_each_stage_checks_each_running_image_id_including_every_ferrule_replica(self):
+        for doc in self.docs.values():
+            doc["Descriptor"]["annotations"] = {"config.digest": doc["Id"]}
+            doc["Id"] = doc["Descriptor"]["digest"]
         inputs = self.prepare(True)
-        ferrule = inputs["images"]["ferruleService"]["config"]
+        ferrule = inputs["images"]["ferruleService"]["imageId"]
         for phase in ("browser-start", "browser-finish", "endpoint-start", "endpoint-replacement"):
             bindings, containers = [], {}
             for role in self.roles + ["ferruleService"]:
@@ -97,7 +141,7 @@ class ImagesTests(unittest.TestCase):
                 cid = f"{len(bindings):064x}"
                 value = inputs["images"][role]
                 bindings.append(role + "=" + cid)
-                containers[cid] = [value["runAs"], value["config"], "true"]
+                containers[cid] = [value["runAs"], value["imageId"], "true"]
             def inspect(cmd, **kwargs):
                 return " ".join(containers[cmd[-1]])
             with patch.object(images.subprocess, "check_output", side_effect=inspect), redirect_stdout(io.StringIO()):
@@ -109,7 +153,7 @@ class ImagesTests(unittest.TestCase):
                         images.check_running(inputs, bindings, phase, ferrule)
                     fields[1] = original
                 with self.assertRaisesRegex(ValueError, "probes used a different image"):
-                    images.check_running(inputs, bindings, phase, "sha256:" + "e" * 64)
+                    images.check_running(inputs, bindings, phase, inputs["images"]["ferruleService"]["config"])
                 with self.assertRaisesRegex(ValueError, "missing running role"):
                     images.check_running(inputs, bindings[1:], phase, ferrule)
 

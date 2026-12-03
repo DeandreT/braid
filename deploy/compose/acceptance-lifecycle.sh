@@ -30,6 +30,12 @@ run_with_local_manifest() (
   trap - EXIT
 )
 
+# The enclosing work directory is private. Keep Git's public file and
+# executable modes inside the image build context, regardless of its umask.
+archive_product_source() {
+  git -C "$1" archive "$2" | tar -xpf - -C "$3"
+}
+
 # The browser stack and the endpoint stage use the same private baseline. Get
 # the IDs from this Compose project on each observation, including every replica.
 verify_endpoint_images() {
