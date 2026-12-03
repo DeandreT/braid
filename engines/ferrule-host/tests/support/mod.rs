@@ -139,19 +139,16 @@ pub fn process(header: &RequestHeader, native: &[u8]) -> Value {
 /// runner can leave descriptors open in the test process without close-on-exec; the sandbox correctly
 /// refuses to start when a child inherits one.
 pub fn close_inherited_descriptors_on_exec() {
-    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
-    use std::os::fd::BorrowedFd;
-    let descriptors: Vec<i32> = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&descriptor| descriptor > 2)
-        .collect();
-    for descriptor in descriptors {
-        // SAFETY: the descriptor is only borrowed for these flag calls, which neither close it nor
-        // transfer ownership. One closed meanwhile (such as the listing's own) fails with EBADF.
-        let borrowed = unsafe { BorrowedFd::borrow_raw(descriptor) };
-        if let Ok(flags) = fcntl_getfd(borrowed) {
-            let _ = fcntl_setfd(borrowed, flags | FdFlags::CLOEXEC);
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let name = entry.unwrap().file_name();
+        let fd: i32 = name.to_str().unwrap().parse().unwrap();
+        if fd > 2 {
+            // SAFETY: F_SETFD takes one integer flag and no pointers. A descriptor another
+            // test thread has already closed yields EBADF; no live Rust fd borrow is assumed.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::EBADF), "fcntl: {error}");
+            }
         }
     }
 }

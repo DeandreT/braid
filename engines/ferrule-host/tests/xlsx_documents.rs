@@ -2,10 +2,12 @@
 mod support;
 
 use std::io::{Cursor, Read, Write};
+use std::process::{Command, Stdio};
 
+use braid_ferrule_host::framing::read_frame;
 use braid_ferrule_host::preview::protocol::{
-    MAX_PREVIEW_INPUT_BYTES, MAX_PREVIEW_OUTPUT_BYTES, PreviewInput, PreviewLimits,
-    PreviewRequestHeader, PreviewTarget, XLSX_PREVIEW_PROTOCOL_VERSION,
+    MAX_PREVIEW_INPUT_BYTES, MAX_PREVIEW_OUTPUT_BYTES, MAX_PREVIEW_RESPONSE_BYTES, PreviewInput,
+    PreviewLimits, PreviewRequestHeader, PreviewTarget, XLSX_PREVIEW_PROTOCOL_VERSION,
 };
 use braid_ferrule_host::preview::{PreviewOutcome, process_preview};
 use braid_ferrule_host::xlsx_document;
@@ -16,7 +18,6 @@ const NATIVE: &[u8] = include_bytes!("fixtures/xlsx-flat.native.json");
 
 #[test]
 fn restricted_child_reads_a_workbook_to_json_but_refuses_the_workbook_writer() {
-    use std::process::{Command, Stdio};
     let input = workbook("Orders", &[row("Order-7", 7)]);
     let mut project: serde_json::Value = serde_json::from_slice(NATIVE).unwrap();
     project["target_options"] = serde_json::json!({"json_document":true});
@@ -47,44 +48,17 @@ fn restricted_child_reads_a_workbook_to_json_but_refuses_the_workbook_writer() {
             None,
         ),
     ] {
-        let mut request = header(mapping, bytes);
-        request.protocol_version = profile.into();
-        let mut frame = support::framed_bytes(&serde_json::to_vec(&request).unwrap(), mapping);
-        frame.extend((bytes.len() as u32).to_be_bytes());
-        frame.extend_from_slice(bytes);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_braid-ferrule-host"))
-            .args([
-                "--service-sandbox",
-                "--cpu-seconds=30",
-                "--memory-bytes=536870912",
-                "--open-files=64",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(&frame).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        let reply = output.stdout.strip_prefix(b"BFS1").unwrap();
-        let len = u32::from_be_bytes(reply[..4].try_into().unwrap()) as usize;
-        let body: serde_json::Value = serde_json::from_slice(&reply[4..4 + len]).unwrap();
-        let payload = &reply[4 + len..];
-        assert_eq!(body["profile"], profile);
+        let (body, artifact) = restricted_preview(profile, mapping, bytes);
         if let Some(reason) = expected_error {
             assert_eq!(body["failure"]["code"], reason, "{body}");
-            assert!(payload.is_empty());
+            assert!(artifact.is_none());
         } else {
             assert!(body["failure"].is_null(), "{body}");
             assert_eq!(
                 body["result"]["artifacts"][0]["mediaType"],
                 "application/json"
             );
-            assert_eq!(
-                u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize,
-                payload.len() - 4
-            );
-            let rows: serde_json::Value = serde_json::from_slice(&payload[4..]).unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&artifact.unwrap()).unwrap();
             assert_eq!(rows, serde_json::json!([{"code":"Order-7","quantity":7}]));
         }
     }
@@ -116,6 +90,49 @@ fn header(native: &[u8], input: &[u8]) -> PreviewRequestHeader {
 
 fn preview(native: &[u8], input: &[u8]) -> PreviewOutcome {
     process_preview(&header(native, input), native, &[input.to_vec()])
+}
+
+fn restricted_preview(
+    profile: &str,
+    native: &[u8],
+    input: &[u8],
+) -> (serde_json::Value, Option<Vec<u8>>) {
+    let mut request = header(native, input);
+    request.protocol_version = profile.into();
+    let mut frame = support::framed_bytes(&serde_json::to_vec(&request).unwrap(), native);
+    frame.extend((input.len() as u32).to_be_bytes());
+    frame.extend_from_slice(input);
+
+    support::close_inherited_descriptors_on_exec();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_braid-ferrule-host"))
+        .args([
+            "--service-sandbox",
+            "--cpu-seconds=30",
+            "--memory-bytes=536870912",
+            "--open-files=64",
+        ])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A startup refusal can close stdin early. Reap the worker and report its exit first.
+    let sent = child.stdin.take().unwrap().write_all(&frame);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{profile}: {}", output.status);
+    sent.unwrap();
+
+    let mut reply = output.stdout.strip_prefix(b"BFS1").expect("sandbox ready");
+    let metadata = read_frame(&mut reply, MAX_PREVIEW_RESPONSE_BYTES).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+    assert_eq!(body["profile"], profile);
+    let artifact = if reply.is_empty() {
+        None
+    } else {
+        Some(read_frame(&mut reply, MAX_PREVIEW_OUTPUT_BYTES).unwrap())
+    };
+    assert!(reply.is_empty(), "unexpected trailing XLSX response bytes");
+    (body, artifact)
 }
 
 fn project() -> ferrule_mapping::Project {
@@ -361,28 +378,7 @@ fn portable_profile_only_admits_canonical_rows_and_returns_exact_new_package() {
         support::digest(output),
         "6fd5a294eb4037d09781b5d2cfe5bd881a3f7bb31ba481335f3dbde68577062f"
     );
-    let mut h = header(&native, &src);
-    h.protocol_version = xlsx_document::PORTABLE_PROFILE.into();
-    let mut frame = support::framed_bytes(&serde_json::to_vec(&h).unwrap(), &native);
-    frame.extend((src.len() as u32).to_be_bytes());
-    frame.extend(&src);
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_braid-ferrule-host"))
-        .args([
-            "--service-sandbox",
-            "--cpu-seconds=30",
-            "--memory-bytes=536870912",
-            "--open-files=64",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&frame).unwrap();
-    let reply = child.wait_with_output().unwrap();
-    assert!(reply.status.success());
-    let bytes = reply.stdout.strip_prefix(b"BFS1").unwrap();
-    let n = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-    let metadata: serde_json::Value = serde_json::from_slice(&bytes[4..4 + n]).unwrap();
+    let (metadata, artifact) = restricted_preview(xlsx_document::PORTABLE_PROFILE, &native, &src);
     assert!(metadata["failure"].is_null(), "{metadata}");
-    assert_eq!(&bytes[8 + n..], output);
+    assert_eq!(&artifact.unwrap(), output);
 }

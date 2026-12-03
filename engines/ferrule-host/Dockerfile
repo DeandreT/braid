@@ -105,7 +105,7 @@ cp -R /work/third-party /runtime/usr/share/braid-ferrule-host/third-party
 EOF
 
 FROM build AS qualification
-RUN cargo test --release --locked --package braid-ferrule-host --lib --test build_qualification --test protocol_qualification --test preview_qualification --test edit_qualification --test sandbox_qualification --test interchange_qualification --test csv_documents
+RUN cargo test --release --locked --package braid-ferrule-host --lib --test build_qualification --test protocol_qualification --test preview_qualification --test edit_qualification --test sandbox_qualification --test interchange_qualification --test csv_documents --test xlsx_documents
 
 FROM scratch
 ARG BRAID_REVISION=""
