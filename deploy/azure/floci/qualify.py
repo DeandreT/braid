@@ -45,7 +45,7 @@ ROLES = {REGISTRY: "7f951dda-4ed3-4680-a7ca-43fe172d538d",
          CONTAINER: "ba92f5b4-2d11-453d-a403-e96b0029c9fe"}
 NOT_TESTED = ["live Entra identity", "effective Azure RBAC", "private routing",
               "image pull or execution", "Container Apps jobs, traffic and runtime readiness",
-              "PostgreSQL runtime, private access and backup, Azure Files mounts, logging and Blob retention",
+              "PostgreSQL runtime, private access, extension policy and backup, Azure Files mounts, logging and Blob retention",
               "whole main.bicep deployment",
               "packaged endpoint activation, invocation and rollback (separate test)"]
 APP_CONTAINERS = {"app": {"server": "server", "edge": "edge"}, "worker": {"worker": "worker"},
@@ -172,9 +172,12 @@ def selected(s, resources):
             foundation[rid] = item
         else:
             require(rid.startswith(s.provider), "resource outside selected group/subscription")
-            require(kind in {ACCOUNT + "/blobServices", ACCOUNT + "/fileServices", ACCOUNT + "/fileServices/shares",
-                             VAULT + "/secrets", ENVIRONMENT + "/storages", "Microsoft.App/jobs",
-                             "Microsoft.OperationalInsights/workspaces"}, "unclassified resource " + kind)
+            extension_policy = (kind == POSTGRES + "/configurations"
+                                and rid == s.database + "/configurations/azure.extensions")
+            require(extension_policy or kind in {
+                ACCOUNT + "/blobServices", ACCOUNT + "/fileServices", ACCOUNT + "/fileServices/shares",
+                VAULT + "/secrets", ENVIRONMENT + "/storages", "Microsoft.App/jobs",
+                "Microsoft.OperationalInsights/workspaces"}, "unclassified resource " + kind)
             excluded.append(rid)
     require(set(foundation) == set(roots), "missing foundation resource in main.bicep")
     return [foundation[rid] for rid in roots], infrastructure, pending, excluded
