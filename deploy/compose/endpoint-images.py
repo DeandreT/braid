@@ -14,33 +14,58 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import manifest
 
 
-def local_digest(image, metadata, requested=None):
-    """Docker config IDs identify containers, but only a manifest or index names OCI contents."""
+def image_descriptor(image):
     descriptor = image.get("Descriptor") or {}
-    if metadata and metadata.get("containerimage.config.digest", image["Id"]) != image["Id"]:
-        raise ValueError("image config differs from this build's export")
-    digests = {ref.rpartition("@")[2] for ref in image.get("RepoDigests") or []}
-    has_descriptor = descriptor.get("mediaType") in (
+    if descriptor.get("mediaType") in (
         "application/vnd.oci.image.manifest.v1+json", "application/vnd.oci.image.index.v1+json",
         "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.docker.distribution.manifest.list.v2+json",
-    )
+    ):
+        return descriptor
+    return {}
+
+
+def config_digest(image):
+    """The classic store uses the config ID; the containerd store uses the descriptor ID."""
+    image_id = image["Id"]
+    descriptor = image_descriptor(image)
+    if descriptor.get("digest") != image_id:
+        return image_id
+    # BuildKit can include this annotation; registry pulls need not.
+    config = (descriptor.get("annotations") or {}).get("config.digest")
+    if config is None:
+        return None
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", config) or config == image_id:
+        raise ValueError("Docker descriptor has an invalid image config digest")
+    return config
+
+
+def local_digest(image, metadata, requested=None):
+    """Only a manifest or index names OCI contents; the config identifies its settings."""
+    descriptor = image_descriptor(image)
+    config = config_digest(image)
+    if metadata:
+        if descriptor and metadata.get("containerimage.digest") != descriptor["digest"]:
+            raise ValueError("OCI digest differs from this build's export")
+        if config is not None and metadata.get("containerimage.config.digest", config) != config:
+            raise ValueError("image config differs from this build's export")
+    digests = {ref.rpartition("@")[2] for ref in image.get("RepoDigests") or []}
     if requested is not None:
         # A client can pin a multi-platform index while Docker inspects its
         # platform manifest. Either the descriptor or a Docker RepoDigest must
         # independently corroborate the digest in the input reference.
-        if requested not in digests and not (has_descriptor and descriptor["digest"] == requested):
+        if requested not in digests and descriptor.get("digest") != requested:
             raise ValueError("requested digest differs from the inspected image's OCI identities")
         digest = requested
-    elif has_descriptor:
+    elif descriptor:
         digest = descriptor["digest"]
-    elif metadata is not None and metadata.get("containerimage.config.digest") == image["Id"]:
+    elif metadata is not None and metadata.get("containerimage.config.digest") == config:
         digest = metadata["containerimage.digest"]
     else:
         # A classic image store can still have the original manifest digest of a pulled image.
         if len(digests) != 1:
             raise ValueError("no unambiguous OCI digest bound to this running image; supply a measured digest reference")
         digest, = digests
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or digest == image["Id"]:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or digest == config:
         raise ValueError("expected an OCI manifest or index digest, not a config ID")
     return digest
 
@@ -56,9 +81,9 @@ def prepare(bindings, work, expected):
         if role not in manifest.IMAGE_FLAGS or role in images or not selected:
             raise ValueError("expected one image input for each role")
         image, = json.loads(subprocess.check_output(["docker", "image", "inspect", "--", selected]))
-        config = image["Id"]
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", config) or (image["Os"], image["Architecture"]) != ("linux", "amd64"):
-            raise ValueError(f"{role}: expected a linux/amd64 image config")
+        image_id = image["Id"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) or (image["Os"], image["Architecture"]) != ("linux", "amd64"):
+            raise ValueError(f"{role}: expected a linux/amd64 image ID")
         revision = (image["Config"].get("Labels") or {}).get("org.opencontainers.image.revision")
         if not revision or not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError(f"{role}: missing product source revision")
@@ -72,15 +97,16 @@ def prepare(bindings, work, expected):
                 raise ValueError(f"{role}: reference or source revision differs from manifest")
         else:
             ref = f"qualification.invalid/braid/{manifest.IMAGE_FLAGS[role]}@{digest}"
-        images[role] = {"config": config, "runAs": ref if expected is not None else config, "reference": ref}
+        images[role] = {"imageId": image_id, "config": config_digest(image),
+                        "runAs": ref if expected is not None else image_id, "reference": ref}
     if images.keys() != manifest.IMAGE_FLAGS.keys() or len(commits) != 1:
         raise ValueError("expected all five application roles from one source revision")
     return {"sourceCommit": commits.pop(), "images": images, "ferrule": expected["ferrule"] if expected else None}
 
 
-def check_running(inputs, bindings, phase, ferrule_config):
-    if inputs["images"]["ferruleService"]["config"] != ferrule_config:
-        raise ValueError("Ferrule identity probes used a different image config")
+def check_running(inputs, bindings, phase, ferrule_image_id):
+    if inputs["images"]["ferruleService"]["imageId"] != ferrule_image_id:
+        raise ValueError("Ferrule identity probes used a different image ID")
     roles = set(manifest.IMAGE_FLAGS)
     if phase.startswith("browser-"):
         roles.remove("mappingEndpoint")
@@ -90,13 +116,14 @@ def check_running(inputs, bindings, phase, ferrule_config):
         if role not in roles or not re.fullmatch(r"[0-9a-f]{12,64}", container):
             raise ValueError("invalid running container binding")
         value = inputs["images"][role]
-        selected, config, running = subprocess.check_output([
+        selected, image_id, running = subprocess.check_output([
             "docker", "container", "inspect", "--format", "{{.Config.Image}} {{.Image}} {{.State.Running}}", container,
         ], text=True).split()
-        if (selected, config, running) != (value["runAs"], value["config"], "true"):
+        if (selected, image_id, running) != (value["runAs"], value["imageId"], "true"):
             raise ValueError(f"{phase}: {role} differs from its original image or is not running")
         seen.add(role)
-        print(f"ok - {phase} {role} container={container} config={config} manifest={value['reference']}")
+        config = value["config"] or "unavailable"
+        print(f"ok - {phase} {role} container={container} imageId={image_id} config={config} manifest={value['reference']}")
     if seen != roles:
         raise ValueError(f"{phase}: missing running role")
 
