@@ -231,12 +231,27 @@ CREATE EXTENSION pg_trgm WITH SCHEMA braid_search_extensions;
 REVOKE ALL ON SCHEMA braid_search_extensions FROM PUBLIC;
 RESET ROLE;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA braid_search_extensions FROM PUBLIC;
+-- REVOKE can warn without removing a grant. Enforce migration 0029's
+-- effective privilege check before committing the roles.
+DO $braid_require_search_extension$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+        JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+        WHERE e.extname = 'pg_trgm' AND n.nspname = 'braid_search_extensions' AND r.rolname = 'braid_migrator')
+        OR pg_catalog.has_schema_privilege('public','braid_search_extensions','USAGE,CREATE')
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'braid_search_extensions' AND pg_catalog.has_function_privilege('public',p.oid,'EXECUTE')) THEN
+        RAISE EXCEPTION 'Catalog search requires DBA-provisioned private pg_trgm without PUBLIC schema or function privileges.' USING ERRCODE='42501';
+    END IF;
+END;
+$braid_require_search_extension$;
 SET ROLE braid_provisioner;
 REVOKE braid_migrator FROM SESSION_USER;
 REVOKE braid_migrator FROM braid_provisioner;
 RESET ROLE;
 DROP ROLE braid_provisioner;
--- Chat routines pin these scope settings in function SET clauses (migration 0011).
+-- The chat routines' function-level SET clauses require these grants (0011 and 0032).
 GRANT SET ON PARAMETER braid.organization_id, braid.chat_principal_id TO braid_migrator;
 COMMIT;
 SQL

@@ -567,21 +567,20 @@ regenerate it after an intended change, set `BRAID_QUALIFY_UPDATE_EXPECTED=1`, t
   for the migration sequence without enabling those services. The optional
   creation/specification features require separate host configuration.
 - **Private search extension.** The platform deployment allowlists `pg_trgm`.
-  The database-roles job installs it in `braid_search_extensions` and removes
-  PUBLIC schema and function privileges. The DBA must be able to revoke privileges
-  on its bootstrap-owned routines. SQL errors roll back the role transaction, and
-  migration 0029 refuses to proceed if PUBLIC privileges remain.
-- **Parameter grant on Flexible Server.** Migration 0011 requires
+  The database-roles job installs it in `braid_search_extensions`. The server
+  administrator needs access to that schema and authority to revoke PUBLIC
+  execution on its bootstrap-owned routines. The job checks the resulting
+  privileges and rolls back the role transaction if any remain, including when
+  PostgreSQL only warns during `REVOKE`. Migration 0029 checks the same prerequisite.
+- **Parameter grant on Flexible Server.** The function-level `SET` clauses in
+  migrations 0011 and 0032 require
   `GRANT SET ON PARAMETER braid.organization_id, braid.chat_principal_id TO braid_migrator`.
-  Its server administrator belongs to `azure_pg_admin` but is not a superuser, and
-  PostgreSQL lets only a superuser or a holder of the grant option grant `SET` on a
-  placeholder parameter. Verify with the database-roles job: success prints the provisioned
-  line; refusal prints `permission denied for parameter braid.organization_id` and rolls back
-   every role (only the empty `braid` database remains). Check this before starting
-   migrations: the application deployment must first create the `database-roles`
-   job. If it is refused, either host PostgreSQL 16
-  with a superuser-capable administrator in the same virtual network, or replace the chat
-  routines' function-level `SET` clauses in the database schema.
+  Ordinary session `SET` on a placeholder does not establish that authority.
+  The Flexible Server administrator belongs to `azure_pg_admin` and is not a
+  superuser. Verify both grants after the database-roles job succeeds and before
+  starting migrations. An error such as `permission denied for parameter braid.organization_id`
+  rolls back the role transaction; on a fresh deployment only the empty `braid`
+  database remains.
 - **Key ring on Azure Files.** The server admits its ring only as a 0700 directory with
   single-link 0600 files owned by its user. The SMB mount presents those owners and modes.
   The session-keys job and a successful server start verify admission on the share. If it
