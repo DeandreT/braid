@@ -279,7 +279,7 @@ echo "Starting $project from new volumes"
 start_on_test_subnets "$work/subnets.yml" "$work/up.log" "$networks" --detach --wait --wait-timeout 300 "${runtime_services[@]}" ||
   { tail -n 20 "$work/up.log" >&2; compose logs --no-color 2>&1 | tail -n 60 >&2; fail 'stack start'; }
 if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
-  verify_endpoint_images browser-start || fail 'browser stack image provenance'
+  verify_endpoint_images browser-start compose || fail 'browser stack image provenance'
 elif [[ ${BRAID_ENDPOINT_ACCEPTANCE_RUN:-} == stage ]]; then
   BRAID_IMAGE=$(running_config server) || fail 'running Session server image'
   BRAID_EDGE_IMAGE=$(running_config edge) || fail 'running edge image'

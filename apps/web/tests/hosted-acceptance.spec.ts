@@ -254,24 +254,32 @@ const comparisonReady = (target: Page) =>
 
 /**
  * Waits for a saved upload or append. When the service could not confirm the call, the page
- * offers an idempotent resend of the original request, which is used a bounded number of times.
+ * offers deliberate recovery of the same operation. A known pending operation can be resumed
+ * without resending the file; use the original resend only when the page offers it.
  */
 async function awaitSaved(
   saved: Locator,
   unknown: Locator,
   resend: RegExp,
+  operation: "upload" | "append",
 ): Promise<void> {
-  const retry = page.getByRole("button", { name: resend });
+  const resendButton = page
+    .getByRole("button", { name: resend })
+    .and(page.locator("button:enabled"));
+  const resumeButton = page
+    .getByRole("button", { name: `Resume ${operation}`, exact: true })
+    .and(page.locator("button:enabled"));
+  const recovery = resendButton.or(resumeButton).first();
   for (let attempt = 1; ; attempt++) {
     await expect(saved.or(unknown).first()).toBeVisible({ timeout: 180_000 });
     if (await saved.isVisible()) return;
     // While the page still waits on the original call, that call can confirm the save; the
-    // resend is offered only once waiting has ended.
-    await expect(saved.or(retry).first()).toBeVisible({ timeout: 180_000 });
+    // deliberate recovery controls are enabled only once waiting has ended.
+    await expect(saved.or(recovery).first()).toBeVisible({ timeout: 180_000 });
     if (await saved.isVisible()) return;
     expect(attempt).toBeLessThan(4);
-    recoveries.push("unconfirmed upload");
-    await retry.click();
+    recoveries.push(`unconfirmed ${operation}`);
+    await recovery.click();
   }
 }
 
@@ -316,9 +324,22 @@ test("signs in through the Session host's Microsoft sign-in", async () => {
       url.pathname === "/sign-in" &&
       url.searchParams.get("returnTo") === projects,
   );
-  await expect(signInStatus(page)).toHaveText(
-    "You are signed out. Sign in to open your workspace.",
+  const signedOut = signInStatus(page).and(
+    page.getByText("You are signed out. Sign in to open your workspace.", {
+      exact: true,
+    }),
   );
+  const checkAgain = page.getByRole("button", {
+    name: "Check again",
+    exact: true,
+  });
+  for (let attempt = 0; ; attempt++) {
+    await expect(signedOut.or(checkAgain).first()).toBeVisible();
+    if (await signedOut.isVisible()) break;
+    expect(attempt).toBeLessThan(2);
+    recoveries.push("initial sign-in status");
+    await checkAgain.click();
+  }
   let returnTo = projects;
   for (let attempt = 1; ; attempt++) {
     await page
@@ -404,6 +425,7 @@ test("uploads a native mapping through the Ferrule service into Blob storage", a
     saved,
     page.getByRole("heading", { name: "Upload outcome is unknown" }),
     /^Resend original (upload|file)$/,
+    "upload",
   );
   scopes.first = ids(
     (await saved
@@ -474,24 +496,41 @@ async function generate(
   const generateButton = reports
     .getByRole("button", { name: `Generate ${name}`, exact: true })
     .first();
-  await expect(done.or(generateButton).first()).toBeVisible({
-    timeout: 180_000,
-  });
-  if (await done.isVisible()) return;
-  try {
-    await generateButton.click({ timeout: 10_000 });
-  } catch (error) {
-    if (!(await done.isVisible())) throw error;
-  }
   const failed = reports.getByRole("heading", {
     name: `${name === "explanation" ? "Explanation" : "Validation"}: Attempt failed`,
   });
+  const checkProgress = reports.getByRole("button", {
+    name: "Check progress",
+    exact: true,
+  });
+  const ready = done.or(failed).or(checkProgress).first();
+  await expect(ready.or(generateButton).first()).toBeVisible({
+    timeout: 180_000,
+  });
+  if (await done.isVisible()) return;
+  if (await generateButton.isVisible()) {
+    try {
+      await generateButton.click({ timeout: 10_000 });
+    } catch (error) {
+      if (!(await ready.isVisible())) throw error;
+    }
+  }
   const operation = name === "explanation" ? "projection" : "validation";
-  for (let attempt = 1; ; attempt++) {
+  let progressReads = 0;
+  let derivationRetries = 0;
+  for (;;) {
     await settleReports(reports);
-    await expect(done.or(failed)).toBeVisible({ timeout: 180_000 });
+    await expect(ready).toBeVisible({ timeout: 180_000 });
     if (await done.isVisible()) return;
-    expect(attempt).toBeLessThan(4);
+    if (!(await failed.isVisible())) {
+      expect(++progressReads).toBeLessThanOrEqual(3);
+      recoveries.push(`${name} progress read`);
+      await checkProgress.click();
+      if (name === "validation" && !(await done.isVisible()))
+        await reportAction(reports, "Read validation again");
+      continue;
+    }
+    expect(++derivationRetries).toBeLessThanOrEqual(3);
     recoveries.push(`${name} derivation`);
     const report = await read<{ nextAttemptAtUtc: string | null }>(
       target,
@@ -640,11 +679,11 @@ test("runs a preview of sample JSON through the worker and the Ferrule service",
   await expect(region).toContainText(runId);
   await expect(region).toContainText("1 of 3");
   await region.getByRole("button", { name: "Show Shipment" }).click();
-  const text = (await page
+  const document = page
     .getByRole("tabpanel", { name: "Result", exact: true })
-    .getByRole("region", { name: "Document bytes", exact: true })
-    .locator("pre")
-    .textContent())!;
+    .getByRole("region", { name: "Document bytes", exact: true });
+  await document.getByRole("button", { name: "Raw text", exact: true }).click();
+  const text = (await document.locator("pre").textContent())!;
   const generatedAt = /"generatedAt": "([^"]+)"/.exec(text)![1];
   expect(text).toBe(shipment(generatedAt));
 });
@@ -829,6 +868,7 @@ test("compares two revisions of the mapping", async () => {
     saved,
     page.getByRole("heading", { name: "Append outcome is unknown" }),
     /^Resend original (append|file)$/,
+    "append",
   );
   scopes.second = ids(
     (await saved

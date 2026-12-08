@@ -74,6 +74,7 @@ project=braid-fixture
 BRAID_ACCEPTANCE_LOG_DIRECTORY=$3
 built_images=()
 runtime_image=
+endpoint_compose_ready=true
 owned_objects() {
   if [[ ${downFails} == true && ! -e $trace ]]; then echo owned; fi
   return ${inventoryFails ? 1 : 0}
@@ -209,6 +210,101 @@ test("a failed compose down fails the run even when label cleanup completes", ()
   assert.equal(result.status, 1);
   assert.deepEqual(result.fallback, ["down", "ps", "network", "volume"]);
   assert.doesNotMatch(result.stdout, /Acceptance passed/);
+});
+
+test("endpoint browser-finish inventories only the parent stack before endpoint settings exist", () => {
+  const root = mkdtempSync(join(tmpdir(), "braid-endpoint-parent-stack-"));
+  try {
+    const stage = fileURLToPath(
+      new URL(
+        "../../deploy/compose/endpoint-acceptance-test.sh",
+        import.meta.url,
+      ),
+    );
+    const result = spawnSync(
+      bash,
+      [
+        "--noprofile",
+        "--norc",
+        "-c",
+        `
+set -euo pipefail
+stage=$1
+export BRAID_ACCEPTANCE_WORK=$2 BRAID_ACCEPTANCE_LOG_DIRECTORY=$2/logs
+shift 2
+export BRAID_ACCEPTANCE_COMPOSE_PROJECT=braid-fixture
+export BRAID_ACCEPTANCE_COMPOSE_FILES=compose.yml:browser-override.yml
+export BRAID_ENDPOINT_ACCEPTANCE_RUN=stage BRAID_ENDPOINT_ACCEPTANCE_RUNTIME=service
+export BRAID_ENDPOINT_LOCAL_MANIFEST=$BRAID_ACCEPTANCE_WORK/staged.json
+export BRAID_ENDPOINT_IMAGE=endpoint:fixture
+for key in BRAID_ACCEPTANCE_PRINCIPAL_ID BRAID_SESSION_ORGANIZATION_ID BRAID_ENTRA_TENANT_ID BRAID_ENTRA_CLIENT_ID \\
+    BRAID_FERRULE_SERVICE_IDENTITY BRAID_FERRULE_COMPILE_TOOLCHAIN BRAID_ACCEPTANCE_TRUST_PEM \\
+    BRAID_ENDPOINT_ENTRA_AUDIENCE BRAID_ENDPOINT_ACCEPTANCE_CALLER_SECRET BRAID_FERRULE_SERVICE_IMAGE \\
+    BRAID_FERRULE_SERVICE_CERTIFICATE_SHA256 BRAID_FERRULE_SERVICE_CLIENT_CERTIFICATE_SHA256 BRAID_ACCEPTANCE_FERRULE_CONFIG; do
+  export "$key=fixture"
+done
+docker() {
+  [[ ! -v BRAID_COMPILED_RUNTIME_IMAGE && ! -v BRAID_ENDPOINT_TARGET_ID && ! -v BRAID_ENDPOINT_PROJECT_ID ]] || return 91
+  case "$1" in
+    compose)
+      [[ \${*:1:11} == "compose --project-name braid-fixture --file compose.yml --file browser-override.yml --profile operator ps --all" &&
+         \${12} == --quiet && $# == 13 ]] || { printf 'unexpected compose: %s\\n' "$*" >&2; return 92; }
+      case "\${13}" in
+        server) printf 'aaaaaaaaaaaa\\n';;
+        edge) printf 'bbbbbbbbbbbb\\n';;
+        runs) printf 'cccccccccccc\\n';;
+        ferrule) printf 'dddddddddddd\\neeeeeeeeeeee\\n';;
+        *) return 93;;
+      esac
+      ;;
+    run)
+      [[ \${@: -1} == runtime-identity && -e $BRAID_ACCEPTANCE_WORK/verified ]] || return 94
+      printf 'reached runtime identity after browser-finish\\n' >&2
+      return 95
+      ;;
+    ps)
+      [[ $* == 'ps --all --quiet --filter label=com.docker.compose.project=braid-fixture --filter label=com.docker.compose.service=endpoint' ]] ||
+        return 96
+      printf 'clean early endpoint inventory\\n' >&2
+      ;;
+    *) printf 'unexpected docker: %s\\n' "$*" >&2; return 97;;
+  esac
+}
+python3() {
+  [[ $1 == -B && \${2##*/} == endpoint-images.py && $4 == --work && $5 == "$BRAID_ACCEPTANCE_WORK" ]] || return 98
+  shift 5
+  [[ $* == '--phase browser-finish --container server=aaaaaaaaaaaa --container edge=bbbbbbbbbbbb --container worker=cccccccccccc --container ferruleService=dddddddddddd --container ferruleService=eeeeeeeeeeee' ]] ||
+    return 99
+  printf 'verified browser inventory\\n' >"$BRAID_ACCEPTANCE_WORK/verified"
+}
+source "$stage"
+`,
+        "endpoint-parent-stack",
+        bashPath(stage),
+        bashPath(root),
+      ],
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: {
+          PATH: "/usr/bin:/bin",
+          ...(windows ? { SystemRoot: process.env.SystemRoot } : {}),
+        },
+      },
+    );
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(
+      result.stderr,
+      /reached runtime identity after browser-finish/,
+    );
+    assert.match(result.stderr, /clean early endpoint inventory/);
+    assert.match(result.stderr, /FAILED: service runtime identity/);
+    assert.doesNotMatch(result.stderr, /unexpected|browser stack changed/);
+    assert.equal(existsSync(join(root, "logs")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test(
