@@ -221,4 +221,44 @@ public sealed class PostgresWorkspacePayloadTests(PostgresFixture fixture)
             cases.Seed.Alice, cases.Seed.ProjectA);
         Assert.Null(await test.Reader.ReadMetadataAsync(test.Actor, test.Organization, test.RunId));
     }
+
+    [PostgresFact]
+    public async Task Get_run_refuses_when_the_installed_completion_grant_is_missing()
+    {
+        await using var test = await RegressionRunPostgresTestSupport.CreateAsync(fixture);
+        Assert.Equal(RegressionRunSubmitOutcome.Created, await test.SubmitAsync());
+        Assert.True(await test.CompleteAsync(await test.ClaimAsync(), test.Success()));
+        var database = test.Cases.Case;
+        await using var catalogDatabase = new PostgresCatalogDatabase(database.CatalogConnectionString);
+        var catalog = new PostgresCatalogReader(catalogDatabase);
+        var reports = new MappingToolFixture();
+        await using var services = new ServiceCollection()
+            .AddSingleton<ICatalogReader>(catalog)
+            .AddSingleton<IRegressionRunMetadataReader>(test.Reader)
+            .AddSingleton<IRevisionReportReader>(reports)
+            .AddSingleton<IRevisionReportMetadataReader>(reports)
+            .BuildServiceProvider();
+        var tools = new WorkspaceToolService(services, new ChatApiOptions(), new(false, true, false, false));
+        var conversation = ChatConversationIntent.ForWorkspace(
+            ChatConversationKey.ForWorkspace(test.Organization, test.Actor.PrincipalId, Guid.NewGuid()),
+            null, new DateTimeOffset(DateTimeOffset.UtcNow.Ticks / 10 * 10, TimeSpan.Zero).AddHours(1));
+        var context = new ChatReadOnlyToolContext(test.Actor, conversation, WorkspaceToolFixture.Turn(tools), Guid.NewGuid(), 1, 32_768, 512);
+        var call = AiToolIntent.Create("call-1", "get_run",
+            AiJsonObject.CopyFrom($$"""{"kind":"regressionRun","runId":"{{test.RunId:D}}"}"""));
+        async Task<WorkspaceToolFixture.ToolReply> ReadAsync() => new(await tools.ExecuteAsync(context, call, CancellationToken.None));
+
+        var available = await ReadAsync();
+        Assert.Equal("available", available.Outcome);
+        Assert.Equal("completed", available.Data.GetProperty("state").GetString());
+
+        // Only this test's database loses the completion grant; the metadata grant remains.
+        await database.ExecuteAsync("REVOKE EXECUTE ON FUNCTION braid.read_regression_run(uuid,uuid) FROM braid_run_reader");
+        Assert.False(await database.ScalarAsync<bool>("SELECT has_function_privilege('braid_run_reader','braid.read_regression_run(uuid,uuid)','EXECUTE')"));
+        Assert.True(await database.ScalarAsync<bool>("SELECT has_function_privilege('braid_run_reader','braid.read_regression_run_metadata(uuid,uuid)','EXECUTE')"));
+        var refused = await ReadAsync();
+        Assert.Equal("unavailable", refused.Outcome);
+        Assert.Equal(JsonValueKind.Null, refused.Data.ValueKind);
+        Assert.Empty(refused.Result.WorkspaceCitations);
+        Assert.Null(refused.Result.DataShared);
+    }
 }
