@@ -38,7 +38,8 @@ public sealed class PersistedBuildIntentFactory(IBuildMetadataReader metadata, I
         var selectedProfile = retained.Environment.Profile;
         var csv = csvProfile is not null && selectedProfile == csvProfile && selectedProfile.Id == BuildWorkerProtocol.CsvProfile;
         var xml = xmlProfile is not null && selectedProfile == xmlProfile && selectedProfile.Id == BuildWorkerProtocol.XmlProfile;
-        var bytes = byteAdapters?.GetValueOrDefault(selectedProfile);
+        (BuildBackendIdentity Backend, ICsvBuildBoundaryReader Reader)? bytes =
+            byteAdapters is not null && byteAdapters.TryGetValue(selectedProfile, out var adapter) ? adapter : null;
         var document = selectedProfile == documentProfile || selectedProfile == interchangeProfile;
         var selectedBackend = selectedProfile == profile ? backend : csv && csvBoundaries is not null ? csvBackend : xml && xmlBoundaries is not null ? xmlBackend : document ? documentBackend : bytes?.Backend;
         if (!retained.Environment.Active || selectedBackend is null) return null;

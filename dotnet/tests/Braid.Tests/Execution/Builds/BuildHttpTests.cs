@@ -265,7 +265,7 @@ public sealed class BuildHttpTests(PostgresFixture fixture)
             CancellationToken token = default) => throw new InvalidOperationException("Package metadata must not publish native source.");
     }
 
-    private static string ApprovalBody(BuildIntent intent) => JsonSerializer.Serialize(new
+    internal static string ApprovalBody(BuildIntent intent) => JsonSerializer.Serialize(new
     {
         buildId = intent.BuildId.ToString("D"),
         revisionId = intent.Revision.RevisionId.ToString("D"),
@@ -296,7 +296,8 @@ public sealed class BuildHttpTests(PostgresFixture fixture)
             MappingPath = $"/api/v1/organizations/{intent.Revision.OrganizationId:D}/projects/{intent.Revision.ProjectId:D}/mappings/{intent.Revision.MappingId:D}";
         }
         internal static async Task<Host> StartAsync(BuildPersistenceTests.Context data, bool enabled = true, bool changedRuntime = false,
-            BuildRuntimeProfile? selectedProfile = null, Guid? principalOverride = null)
+            BuildRuntimeProfile? selectedProfile = null, Guid? principalOverride = null,
+            Func<IBuildMetadataReader, IRevisionReportMetadataReader, RegressionRunReadService, IBuildIntentFactory>? activeIntents = null)
         {
             var reservation = new TcpListener(IPAddress.Loopback, 0); reservation.Start();
             var origin = new Uri("http://127.0.0.1:" + ((IPEndPoint)reservation.LocalEndpoint).Port);
@@ -314,13 +315,15 @@ public sealed class BuildHttpTests(PostgresFixture fixture)
             var reader = new PostgresBuildRunStore(test.RegressionConnectionString("braid_build_run_reader"), BuildRunDatabaseProfile.Reader);
             var writer = new PostgresBuildRunStore(test.RegressionConnectionString("braid_build_run_writer"), BuildRunDatabaseProfile.Writer);
             var reports = new PostgresRevisionReportDatabase(test.ReportConnectionString);
-            var controls = new BuildControlService(data.Store, catalogReader, new PostgresRevisionReportMetadataReader(reports), new RegressionRunReadService(data.Runs.Reader, data.Runs.Cases.Reader));
+            var sources = new PostgresRevisionReportMetadataReader(reports);
+            var evidence = new RegressionRunReadService(data.Runs.Reader, data.Runs.Cases.Reader);
+            var controls = new BuildControlService(data.Store, catalogReader, sources, evidence);
             Host? host = null;
             builder.Services.AddSingleton<ICatalogReader>(catalogReader);
             builder.Services.AddSingleton<IBuildMetadataReader>(_ => { host!.MetadataResolutions++; return metadata; });
             builder.Services.AddSingleton<IBuildRunReader>(reader); builder.Services.AddSingleton<IBuildRunCommands>(writer);
-            builder.Services.AddSingleton<IBuildIntentFactory>(_ => new NeverIntent(host!));
-            builder.Services.AddSingleton<IBuildApprovalWriter>(_ => new NeverApproval(host!));
+            builder.Services.AddSingleton<IBuildIntentFactory>(_ => activeIntents?.Invoke(metadata, sources, evidence) ?? new NeverIntent(host!));
+            builder.Services.AddSingleton<IBuildApprovalWriter>(_ => activeIntents is null ? new NeverApproval(host!) : controls);
             builder.Services.AddSingleton(provider => new BuildApprovalRecoveryService(provider.GetRequiredService<IBuildMetadataReader>(), provider.GetRequiredService<IBuildIntentFactory>(),
                 provider.GetRequiredService<IBuildApprovalWriter>(), catalogReader));
             builder.Services.AddSingleton(provider => new BuildSubmissionService(provider.GetRequiredService<IBuildMetadataReader>(), reader, writer, controls, catalogReader, backend, data.Intent.Profile));
