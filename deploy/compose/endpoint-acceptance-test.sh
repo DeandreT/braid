@@ -83,12 +83,14 @@ project=$BRAID_ACCEPTANCE_COMPOSE_PROJECT
 principal=$BRAID_ACCEPTANCE_PRINCIPAL_ID
 runtime=$BRAID_ENDPOINT_ACCEPTANCE_RUNTIME
 work=$(mktemp -d "$BRAID_ACCEPTANCE_WORK/endpoint.XXXXXXXX")
-files=()
+parent_files=()
 IFS=: read -r -a acceptance_files <<<"$BRAID_ACCEPTANCE_COMPOSE_FILES"
-for file in "${acceptance_files[@]}" "$compose_directory/compose.endpoint.yml" "$compose_directory/compose.endpoint-$runtime.yml" \
-  "$compose_directory/compose.endpoint-acceptance.yml"; do
-  files+=(--file "$file")
+for file in "${acceptance_files[@]}"; do
+  parent_files+=(--file "$file")
 done
+files=("${parent_files[@]}" --file "$compose_directory/compose.endpoint.yml"
+  --file "$compose_directory/compose.endpoint-$runtime.yml" --file "$compose_directory/compose.endpoint-acceptance.yml")
+endpoint_compose_ready=false
 built_images=()
 runtime_image=
 # shellcheck source=endpoint-settlement.sh
@@ -98,6 +100,12 @@ compose() {
   docker compose --project-name "$project" "${files[@]}" --profile operator "$@"
 }
 
+# The parent stack is already running. Compose interpolates all files even
+# for ps/exec on a single service, so defer the endpoint files until configured.
+parent_compose() {
+  docker compose --project-name "$project" "${parent_files[@]}" --profile operator "$@"
+}
+
 # Every step is attempted. A failed step fails the stage, and so does any runtime container that had to
 # be removed here or earlier: settlement keeps its evidence but never turns the run into a pass.
 cleanup() {
@@ -105,7 +113,7 @@ cleanup() {
   set +e
   acceptance_result "$status"
   status=$?
-  if ((status != 0)) && [[ -n ${BRAID_ACCEPTANCE_LOG_DIRECTORY:-} ]]; then
+  if ((status != 0)) && [[ $endpoint_compose_ready == true && -n ${BRAID_ACCEPTANCE_LOG_DIRECTORY:-} ]]; then
     # The endpoint and the tools write fixed status lines only.
     mkdir -p "$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project" &&
       compose logs --no-color --timestamps endpoint >"$BRAID_ACCEPTANCE_LOG_DIRECTORY/$project/endpoint.log" 2>&1
@@ -116,7 +124,7 @@ cleanup() {
     --filter label=com.docker.compose.service=endpoint); then
     cleanup_status=1
   elif [[ -n $containers ]]; then
-    compose rm --stop --force endpoint >/dev/null 2>&1 || cleanup_status=1
+    [[ $endpoint_compose_ready == true ]] && compose rm --stop --force endpoint >/dev/null 2>&1 || cleanup_status=1
   fi
   if [[ -n $runtime_image ]]; then
     settle "$project" cleanup || cleanup_status=1
@@ -137,7 +145,7 @@ fail() {
 
 if [[ $runtime == service ]]; then
   if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
-    verify_endpoint_images browser-finish || fail 'browser stack changed before endpoint stage'
+    verify_endpoint_images browser-finish parent_compose || fail 'browser stack changed before endpoint stage'
   fi
   # The hosted shape: the endpoint image without a Docker CLI, executing through the run's Ferrule service.
   if [[ -z ${BRAID_ENDPOINT_IMAGE:-} ]]; then
@@ -201,7 +209,7 @@ fi
 # The browser selected two builds on different revisions of this mapping. Independently
 # read their stored provenance and require the very same registered environment.
 sql() {
-  compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d braid -At -F ' ' -c "$1"
+  parent_compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d braid -At -F ' ' -c "$1"
 }
 BRAID_ENDPOINT_COMPILER_IDENTITY=sha256:$(printf 'braid.compiler-identity.v1\nnative=%s\ntoolchain=%s\n' \
   "$BRAID_FERRULE_SERVICE_IDENTITY" "$BRAID_FERRULE_COMPILE_TOOLCHAIN" | sha256sum | cut -d' ' -f1)
@@ -241,6 +249,7 @@ if [[ $runtime == docker ]]; then
   export BRAID_DOCKER_GID
 fi
 compose config --quiet || fail 'endpoint stack configuration'
+endpoint_compose_ready=true
 if [[ $runtime == service ]]; then
   # Every service replica restarts with the execute profile enabled and the endpoint's pin admitted.
   compose up --detach --wait --wait-timeout 300 --no-deps --force-recreate ferrule >/dev/null 2>"$work/ferrule.log" ||
@@ -320,7 +329,7 @@ if [[ -n ${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-}${BRAID_ENDPOINT_LOCAL_MANIFEST:
   if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-} ]]; then
     inputs+=(--local-manifest "$BRAID_ACCEPTANCE_WORK/measured-endpoint.json")
   fi
-  verify_endpoint_images endpoint-start "${inputs[@]}" || fail 'measured running image provenance'
+  verify_endpoint_images endpoint-start compose "${inputs[@]}" || fail 'measured running image provenance'
 fi
 if [[ $runtime == service ]]; then
   verify_socket_free_stack || fail 'no Docker socket in the hosted stack'
@@ -465,7 +474,7 @@ start_endpoint --force-recreate
 [[ $endpoint != "$previous" && $(docker inspect --format '{{.Image}}' "$endpoint") == "$previous_image" ]] ||
   fail 'corrected deployment did not replace the endpoint with the checked image'
 if [[ -n ${BRAID_ENDPOINT_LOCAL_MANIFEST:-}${BRAID_ENDPOINT_ACCEPTANCE_MANIFEST:-} ]]; then
-  verify_endpoint_images endpoint-replacement || fail 'replacement stack image provenance'
+  verify_endpoint_images endpoint-replacement compose || fail 'replacement stack image provenance'
 fi
 call after-replacement "$(uuid)" caller
 completed after-replacement "$rollback_release" false 0

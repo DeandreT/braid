@@ -39,13 +39,13 @@ archive_product_source() {
 # The browser stack and the endpoint stage use the same private baseline. Get
 # the IDs from this Compose project on each observation, including every replica.
 verify_endpoint_images() {
-  local phase=$1 role_service containers id
-  shift
+  local phase=$1 inventory=$2 role_service containers id
+  shift 2
   local roles=(server:server edge:edge worker:runs ferruleService:ferrule)
   if [[ $phase == endpoint-* ]]; then roles+=(mappingEndpoint:endpoint); fi
   local args=(check --work "$BRAID_ACCEPTANCE_WORK" --phase "$phase")
   for role_service in "${roles[@]}"; do
-    containers=$(compose ps --all --quiet "${role_service#*:}") && [[ -n $containers ]] || return 1
+    containers=$("$inventory" ps --all --quiet "${role_service#*:}") && [[ -n $containers ]] || return 1
     for id in $containers; do args+=(--container "${role_service%%:*}=$id"); done
   done
   python3 -B "$compose_directory/endpoint-images.py" "${args[@]}" "$@"
