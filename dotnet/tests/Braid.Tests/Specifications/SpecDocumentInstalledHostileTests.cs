@@ -402,7 +402,7 @@ public sealed class SpecDocumentInstalledHostileTests(ITestOutputHelper output)
         yield return new("genuine-password-encrypted-Office", encrypted, defaults, SpecExtractionOutcome.Unsupported, "legacy-or-encrypted-office");
     }
 
-    // FINAL public synthetic msoffcrypto-tool 6.1.0 ECMA-376 Agile OLE fixtures, public password braid-fixture-only.
+    // Public synthetic msoffcrypto-tool 6.1.0 ECMA-376 Agile OLE fixtures, both encrypted with weft-fixture-only.
     // Parent manifest records independent AES password-verifier/HMAC decryption and byte-identical OOXML recovery,
     // plus fresh msoffcrypto verification and wrong-password/cipher-mutation refusals. No desktop Office acceptance claimed.
     // Final plaintext ZIPs have a 4096-byte ZIP comment; the rejected tiny DOCX draft is deliberately not embedded.

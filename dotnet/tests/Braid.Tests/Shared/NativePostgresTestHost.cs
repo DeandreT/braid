@@ -11,6 +11,7 @@ namespace Braid.Tests;
 internal sealed class NativePostgresTestHost : IAsyncDisposable
 {
     internal const string RequiredVersion = "16.15";
+    internal const int ConnectionTimeoutSeconds = 15;
     private readonly string binaryDirectory;
     private readonly string owner = Guid.NewGuid().ToString("N");
     private readonly string username;
@@ -61,8 +62,9 @@ internal sealed class NativePostgresTestHost : IAsyncDisposable
         try
         {
             await File.WriteAllTextAsync(passwordFile, password, new UTF8Encoding(false));
+            // Catalog bootstrap and the final durable disk sync are setup work, not server readiness.
             await CommandAsync("initdb", ["-D", data, "--locale=C", "--encoding=UTF8", "--auth=scram-sha-256",
-                "--username", username, "--pwfile", passwordFile], timeoutSeconds: 60);
+                "--username", username, "--pwfile", passwordFile], timeoutSeconds: 240);
         }
         finally { File.Delete(passwordFile); }
         var reservation = new TcpListener(IPAddress.Loopback, 0);
@@ -87,6 +89,7 @@ internal sealed class NativePostgresTestHost : IAsyncDisposable
         RequireOwnedDirectory();
         if (server is not null) throw new InvalidOperationException("The owned native server has not stopped.");
         var start = StartInfo("postgres", ["-D", data, "-h", "127.0.0.1", "-p", Port.ToString(CultureInfo.InvariantCulture),
+            "-c", "TimeZone=UTC",
             "-c", "unix_socket_directories=", "-c", "logging_collector=off", "-c", "log_statement=none",
             "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse",
             "-c", "shared_buffers=32MB"]);
@@ -104,7 +107,7 @@ internal sealed class NativePostgresTestHost : IAsyncDisposable
                 Username = username,
                 Password = password,
                 Pooling = false,
-                Timeout = 1,
+                Timeout = ConnectionTimeoutSeconds,
                 SslMode = SslMode.Disable,
                 IncludeErrorDetail = false
             }.ConnectionString;
@@ -116,10 +119,10 @@ internal sealed class NativePostgresTestHost : IAsyncDisposable
                 {
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync(deadline.Token);
-                    await using var check = new NpgsqlCommand("SELECT current_setting('server_version'), current_setting('listen_addresses'), current_setting('data_directory')", connection);
+                    await using var check = new NpgsqlCommand("SELECT current_setting('server_version'), current_setting('listen_addresses'), current_setting('data_directory'), current_setting('TimeZone')", connection);
                     await using var reader = await check.ExecuteReaderAsync(deadline.Token);
                     if (!await reader.ReadAsync(deadline.Token) || reader.GetString(0) != RequiredVersion ||
-                        reader.GetString(1) != "127.0.0.1" || !SamePath(reader.GetString(2), data))
+                        reader.GetString(1) != "127.0.0.1" || !SamePath(reader.GetString(2), data) || reader.GetString(3) != "UTC")
                         throw new InvalidOperationException("The native PostgreSQL endpoint did not match its owned cluster.");
                     RequireOwnedProcess();
                     return;
@@ -223,11 +226,13 @@ internal sealed class NativePostgresTestHost : IAsyncDisposable
                 throw new InvalidOperationException($"Native PostgreSQL {tool} failed with exit code {process.ExitCode}.");
             return await stdout;
         }
-        catch
+        catch (Exception failure)
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
             using var reap = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await process.WaitForExitAsync(reap.Token);
+            if (failure is OperationCanceledException && deadline.IsCancellationRequested)
+                throw new TimeoutException($"Native PostgreSQL {tool} exceeded its {timeoutSeconds}-second deadline.", failure);
             throw;
         }
     }

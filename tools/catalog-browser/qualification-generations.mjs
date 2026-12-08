@@ -64,6 +64,7 @@ export class CatalogGenerations {
   #attempted = new Set();
   #latestInventoryRevision = -1;
   #latestCheckpoint = genesis;
+  #retiredAcknowledged = 0;
   #disposing = null;
   #active = false;
   #failed = false;
@@ -304,6 +305,7 @@ export class CatalogGenerations {
     report(errors, "native lifecycle and disposal failed");
     this.#latestInventoryRevision = verified.revision;
     this.#latestCheckpoint = verified.checkpoint;
+    this.#retiredAcknowledged += verified.acknowledged;
     for (const { generationId } of generations) this.#live.delete(generationId);
     this.#fences.push(ticket);
     return result;
@@ -356,6 +358,14 @@ export class CatalogGenerations {
     // outstanding population rather than dropping it from the final fence.
     if (browserWide && remaining.producers !== 0)
       throw Error("browser-end prepare has unrepresented producers");
+    const origins = freezeOrigins(reply.origins, generations, base, remaining);
+    // Each verified scope retires distinct generations. Its acknowledged
+    // records cannot also belong to an origin selected by a later fence.
+    const available = base.sequence - this.#retiredAcknowledged;
+    if (origins.reduce((sum, o) => sum + o.acknowledged, 0) > available)
+      throw Error("receipt prefix cannot cover retired and selected origins");
+    if (browserWide && available !== 0)
+      throw Error("browser-end journal contains unaccounted receipts");
     const ticket = Object.freeze({
       epoch: this.#epoch,
       scope,
@@ -366,7 +376,7 @@ export class CatalogGenerations {
       revision: reply.revision,
       generations,
       receiptCheckpoint: base,
-      origins: freezeOrigins(reply.origins, generations, base, remaining),
+      origins,
       remaining,
     });
     await this.#authenticate(
@@ -441,6 +451,10 @@ export class CatalogGenerations {
     return {
       revision: terminal.inventoryRevision,
       checkpoint: terminal.finalizedHead,
+      acknowledged: extension.settlements.reduce(
+        (sum, o) => sum + o.acknowledged,
+        0,
+      ),
     };
   }
 

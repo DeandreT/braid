@@ -1,0 +1,1589 @@
+diff --git a/third_party/blink/renderer/bindings/core/v8/isolated_world_csp.cc b/third_party/blink/renderer/bindings/core/v8/isolated_world_csp.cc
+index c33f57a..266f55a 100644
+--- a/third_party/blink/renderer/bindings/core/v8/isolated_world_csp.cc
++++ b/third_party/blink/renderer/bindings/core/v8/isolated_world_csp.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/isolated_world_csp.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ 
+ #include <utility>
+ 
+@@ -39,6 +40,7 @@ class IsolatedWorldCSPDelegate final
+                            int32_t world_id,
+                            CSPType type)
+       : window_(&window),
++        braid_owner_(BraidProducerStream::From(&window)),
+         security_origin_(std::move(security_origin)),
+         world_id_(world_id),
+         csp_type_(type) {
+@@ -85,6 +87,8 @@ class IsolatedWorldCSPDelegate final
+   String GetDocumentReferrer() override { return g_empty_string; }
+   void DispatchViolationEvent(const SecurityPolicyViolationEventInit&,
+                               Element*) override {
++    if (braid_owner_)
++      braid_owner_->Refuse("isolated-world-csp");
+     // Sanity check that an empty CSP doesn't lead to a violation.
+     DCHECK(csp_type_ == CSPType::kNonEmpty);
+   }
+@@ -93,6 +97,8 @@ class IsolatedWorldCSPDelegate final
+                            bool is_frame_ancestors_violation,
+                            const Vector<String>& report_endpoints,
+                            bool use_reporting_api) override {
++    if (braid_owner_)
++      braid_owner_->Refuse("isolated-world-csp");
+     // Sanity check that an empty CSP doesn't lead to a violation.
+     DCHECK(csp_type_ == CSPType::kNonEmpty);
+   }
+@@ -133,6 +139,7 @@ class IsolatedWorldCSPDelegate final
+ 
+  private:
+   const Member<LocalDOMWindow> window_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
+   const scoped_refptr<SecurityOrigin> security_origin_;
+   const int32_t world_id_;
+   const CSPType csp_type_;
+diff --git a/third_party/blink/renderer/core/execution_context/execution_context.cc b/third_party/blink/renderer/core/execution_context/execution_context.cc
+index cffafe3..0a46b8d 100644
+--- a/third_party/blink/renderer/core/execution_context/execution_context.cc
++++ b/third_party/blink/renderer/core/execution_context/execution_context.cc
+@@ -44,6 +44,7 @@
+ #include "third_party/blink/renderer/core/execution_context/agent.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_state_observer.h"
+ #include "third_party/blink/renderer/core/fileapi/public_url_manager.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ #include "third_party/blink/renderer/core/frame/integrity_policy.h"
+@@ -175,6 +176,8 @@ void ExecutionContext::SetLifecycleState(mojom::FrameLifecycleState state) {
+ }
+ 
+ void ExecutionContext::NotifyContextDestroyed() {
++  if (auto stream = BraidProducerStream::From(this))
++    stream->ContextDestroyed();
+   ContextLifecycleNotifier::NotifyContextDestroyed();
+ }
+ 
+@@ -359,6 +362,13 @@ ExecutionContext::GetContentSecurityPolicyDelegate() {
+   return *csp_delegate_;
+ }
+ 
++void ExecutionContext::RenewBraidCSPDelegateForWindowReuse() {
++  // Already-bound policies and posted tasks keep the original delegate. An
++  // old policy invoking it later must never produce on the replacement pipe.
++  auto& original = static_cast<ExecutionContextCSPDelegate&>(*csp_delegate_);
++  csp_delegate_ = original.ForBraidWindowReuse();
++}
++
+ const DOMWrapperWorld* ExecutionContext::GetCurrentWorld() const {
+   v8::Isolate* isolate = GetIsolate();
+   v8::HandleScope handle_scope(isolate);
+diff --git a/third_party/blink/renderer/core/execution_context/execution_context.h b/third_party/blink/renderer/core/execution_context/execution_context.h
+index 684d62b..fa5b6ff 100644
+--- a/third_party/blink/renderer/core/execution_context/execution_context.h
++++ b/third_party/blink/renderer/core/execution_context/execution_context.h
+@@ -518,6 +518,7 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
+   // Resetting the Agent is only necessary for a special case related to the
+   // GetShouldReuseGlobalForUnownedMainFrame() Setting.
+   void ResetAgent(Agent* agent) { agent_ = agent; }
++  void RenewBraidCSPDelegateForWindowReuse();
+ 
+  private:
+   // ConsoleLogger implementation.
+@@ -554,7 +555,7 @@ class CORE_EXPORT ExecutionContext : public Supplementable<ExecutionContext>,
+ 
+   Member<PublicURLManager> public_url_manager_;
+ 
+-  const Member<ContentSecurityPolicyDelegate> csp_delegate_;
++  Member<ContentSecurityPolicyDelegate> csp_delegate_;
+ 
+   // Counter that keeps track of how many window interaction calls are allowed
+   // for this ExecutionContext. Callers are expected to call
+diff --git a/third_party/blink/renderer/core/frame/build.gni b/third_party/blink/renderer/core/frame/build.gni
+index 22a413e..1d9beaf 100644
+--- a/third_party/blink/renderer/core/frame/build.gni
++++ b/third_party/blink/renderer/core/frame/build.gni
+@@ -19,6 +19,8 @@ blink_core_sources_frame = [
+   "coop_access_violation_report_body.h",
+   "crash_report_context.cc",
+   "crash_report_context.h",
++  "csp/braid_producer_stream.cc",
++  "csp/braid_producer_stream.h",
+   "csp/content_security_policy.cc",
+   "csp/content_security_policy.h",
+   "csp/content_security_policy_violation_type.h",
+diff --git a/third_party/blink/renderer/core/frame/csp/braid_producer_stream.cc b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.cc
+new file mode 100644
+index 0000000..749633b
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.cc
+@@ -0,0 +1,317 @@
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++
++#include <utility>
++
++#include "base/command_line.h"
++#include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/dom/document_init.h"
++#include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/workers/worker_global_scope.h"
++#include "third_party/blink/renderer/platform/mojo/browser_interface_broker_proxy_impl.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++
++namespace blink {
++
++bool BraidProducerStream::Enabled() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "braid-csp-producer-journal");
++}
++
++std::shared_ptr<BraidProducerStream> BraidProducerStream::From(
++    ExecutionContext* context) {
++  if (!context)
++    return nullptr;
++  return static_cast<ExecutionContextCSPDelegate&>(
++             context->GetContentSecurityPolicyDelegate())
++      .braid_stream;
++}
++
++void BraidProducerStream::RefuseFrom(ExecutionContext* context,
++                                     const char* reason) {
++  if (auto stream = From(context))
++    stream->Refuse(reason);
++}
++
++void BraidProducerStream::RefuseWorklet(
++    const std::shared_ptr<BraidProducerStream>& owner) {
++  if (owner) {
++    owner->Refuse("untracked-worklet");
++  } else if (Enabled()) {
++    // For out-of-process worklets the renderer has no initiating frame.
++    // A process-scoped bind is itself a veto, never a producer enrollment.
++    // Do not send Open, invent an owner token, or change ordinary startup.
++    mojo::Remote<Interface> veto;
++    Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
++        veto.BindNewPipeAndPassReceiver());
++    veto->Refuse("untracked-worklet");
++  }
++}
++
++BraidProducerStream::BraidProducerStream(
++    mojo::PendingRemote<Interface> sender) {
++  if (sender)
++    pipe_.Bind(std::move(sender));
++}
++
++void BraidProducerStream::OpenDocument(const DocumentToken& token,
++                                       const DocumentInit& init) {
++  if (pipe_.is_bound() || document_ || worker_) {
++    Lost();
++    return;
++  }
++  document_ = token;
++  receiver_ = pipe_.BindNewPipeAndPassReceiver();
++  SendOpen(document_->ToString());
++  // Use the native factory selection, not the URL, a page-visible MIME
++  // string, or an element's later (possibly adopted) owner document.
++  switch (init.GetType()) {
++    case DocumentInit::Type::kHTML:
++      if (init.IsForExternalHandler()) {
++        Refuse("unsupported-document-flavor");
++        return;
++      }
++      document_flavor_ = "html";
++      break;
++    case DocumentInit::Type::kXHTML:
++      document_flavor_ = "xhtml";
++      break;
++    case DocumentInit::Type::kSVG:
++      document_flavor_ = "svg";
++      break;
++    default:
++      Refuse("unsupported-document-flavor");
++  }
++}
++
++void BraidProducerStream::DeliverToFrame(Document& document) {
++  auto* window = document.domWindow();
++  if (!receiver_ || !window || !window->GetFrame() ||
++      window->document() != &document || document_ != document.Token()) {
++    Lost();
++    return;
++  }
++  // On regular commits the old broker may have just been replaced. All
++  // earlier messages already belong to this pipe, including a pre-commit Lost.
++  const auto& broker = window->GetBrowserInterfaceBroker();
++  if (&broker == &GetEmptyBrowserInterfaceBroker()) {
++    Refuse("missing-frame-broker");
++    return;
++  }
++  broker.GetInterface(std::move(receiver_));
++}
++
++void BraidProducerStream::OpenWorker(WorkerGlobalScope& worker) {
++  if (worker_created_) {
++    Lost();
++    return;
++  }
++  worker_created_ = true;
++  EnsureWorkerOpen(worker);
++}
++
++void BraidProducerStream::EnsureWorkerOpen(WorkerGlobalScope& worker) {
++  if (document_ || retired_) {
++    Lost();
++    return;
++  }
++  const WorkerToken token = worker.GetWorkerToken();
++  if (worker_) {
++    // The legacy dedicated-worker factory can bind CSP before returning the
++    // new scope. The common thread initialization sees the same scope next.
++    if (*worker_ != token)
++      Lost();
++    return;
++  }
++  worker_ = token;
++  const bool creator_supplied_pipe = pipe_.is_bound();
++  if (!creator_supplied_pipe)
++    receiver_ = pipe_.BindNewPipeAndPassReceiver();
++  SendOpen(token.ToString());
++  if (token.Is<DedicatedWorkerToken>() != creator_supplied_pipe)
++    Lost();
++
++  const auto& broker = worker.GetBrowserInterfaceBroker();
++  if (!broker.is_bound()) {
++    Lost();  // A browser host without a bound receiver must remain unresolved.
++    return;
++  }
++  if (receiver_)
++    broker.GetInterface(std::move(receiver_));
++}
++
++void BraidProducerStream::BoundWorkerPolicy(WorkerGlobalScope& worker) {
++  EnsureWorkerOpen(worker);
++  if (worker_policy_bound_)
++    Lost();
++  worker_policy_bound_ = true;
++}
++
++void BraidProducerStream::EvaluatedWorker(bool success) {
++  if (!worker_policy_bound_ || worker_evaluated_ || !success)
++    Lost();
++  worker_evaluated_ = true;
++}
++
++bool BraidProducerStream::Matches(const ExecutionContext& context) const {
++  if (auto* window = DynamicTo<LocalDOMWindow>(context))
++    return window->document() && document_ == window->document()->Token();
++  if (auto* worker = DynamicTo<WorkerGlobalScope>(context))
++    return worker_ == worker->GetWorkerToken();
++  return false;
++}
++
++bool BraidProducerStream::IsOpen() const {
++  return !generation_.IsNull() && pipe_.is_connected() && !lost_ && !retired_;
++}
++
++void BraidProducerStream::SendOpen(const std::string& generation) {
++  generation_ = String::FromUtf8(generation);
++  pipe_->Open(generation_);
++  if (!refusal_.IsNull())
++    pipe_->Refuse(refusal_);
++  else if (lost_)
++    pipe_->Lost();  // A production before the original token existed.
++}
++
++bool BraidProducerStream::Matches(const String& generation) const {
++  return !generation_.IsNull() && generation_ == generation;
++}
++
++uint32_t BraidProducerStream::Produce(ExecutionContext& context,
++                                      const Element* caller,
++                                      uint32_t handoff) {
++  if (!CanPublish() || context.IsContextDestroyed() || !Matches(context) ||
++      (worker_ && !worker_policy_bound_) || produced_ == 4096) {
++    Lost();
++    return 0;
++  }
++  if (worker_ && caller) {
++    Refuse("worker-element-production");
++    return 0;
++  }
++  String kind =
++      worker_ ? String("worker")
++              : StrCat({document_flavor_, caller ? "-element" : "-document"});
++  pending_dispatches_.insert(++produced_);
++  pipe_->Produced(produced_, kind, handoff);
++  return produced_;
++}
++
++void BraidProducerStream::Returned(ExecutionContext& context,
++                                   uint32_t sequence,
++                                   const char* recipient) {
++  if (!CanPublish() || context.IsContextDestroyed() || !Matches(context) ||
++      !pending_dispatches_.erase(sequence)) {
++    Lost();
++    return;
++  }
++  pipe_->Returned(sequence, String::FromUtf8(recipient));
++}
++
++void BraidProducerStream::Received(uint32_t handoff, bool report_only) {
++  if (!CanPublish() || !handoff) {
++    Lost();
++    return;
++  }
++  pipe_->Received(handoff, report_only);
++}
++
++void BraidProducerStream::Resource(uint64_t id, const char* phase) {
++  if (!CanPublish()) {
++    Lost();
++    return;
++  }
++  pipe_->Resource(id, String::FromUtf8(phase));
++}
++
++void BraidProducerStream::MessageSent(const String& id, const String& target) {
++  if (!CanPublish()) {
++    Lost();
++    return;
++  }
++  pipe_->MessageSent(id, target);
++}
++
++void BraidProducerStream::MessageReturned(const String& id) {
++  if (!CanPublish()) {
++    Lost();
++    return;
++  }
++  pipe_->MessageReturned(id);
++}
++
++void BraidProducerStream::Refuse(const char* reason) {
++  if (lost_)
++    return;
++  refusal_ = String::FromUtf8(reason);
++  if (!generation_.IsNull())
++    pipe_->Refuse(refusal_);
++  lost_ = true;
++}
++
++void BraidProducerStream::ChildRequested(ExecutionContext& creator,
++                                         const DedicatedWorkerToken& child) {
++  if (!CanPublish() || creator.IsContextDestroyed() || !Matches(creator)) {
++    Lost();
++    return;
++  }
++  pipe_->ChildRequested(String::FromUtf8(child.ToString()));
++}
++
++void BraidProducerStream::RetireDocument(const Document* document) {
++  if (!document || document_ != document->Token()) {
++    Lost();
++    return;
++  }
++  Retire();
++}
++
++void BraidProducerStream::RetireWorker(bool graceful) {
++  if (!graceful || !worker_created_ || !worker_policy_bound_ ||
++      !worker_evaluated_) {
++    Lost();
++    return;
++  }
++  Retire();
++}
++
++void BraidProducerStream::ContextDestroyed() {
++  context_destroyed_ = true;
++  // Once the context is destroyed no posted CSP task can earn a return.
++  // Record that fact before destruction observers or disposal can close a pipe.
++  if (IsOpen())
++    CheckDispatchesReturned();
++}
++
++bool BraidProducerStream::CheckDispatchesReturned() {
++  if (pending_dispatches_.empty())
++    return true;
++  Refuse("unsettled-producer-retirement");
++  return false;
++}
++
++void BraidProducerStream::Retire() {
++  if (!IsOpen() || receiver_) {
++    Lost();
++    return;
++  }
++  // A secure window reuse retires the old document without destroying the
++  // shared ExecutionContext. Apply the same original-sequence check here.
++  if (!CheckDispatchesReturned())
++    return;
++  retired_ = true;
++  pipe_->Retire(produced_);
++  // Leave the endpoint with its original owners. A queued dispatch or later
++  // call can still invalidate it; only the browser can observe disconnection.
++}
++
++void BraidProducerStream::Lost() {
++  if (!lost_ && !generation_.IsNull())
++    pipe_->Lost();
++  lost_ = true;
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/frame/csp/braid_producer_stream.h b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.h
+new file mode 100644
+index 0000000..02af3d3
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.h
+@@ -0,0 +1,92 @@
++// One original renderer CSP producer. The browser independently identifies the
++// owner of the receiver and observes the peer closing. Neither is a page API.
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_STREAM_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_STREAM_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-blink.h"
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++class Document;
++class DocumentInit;
++class Element;
++class ExecutionContext;
++class WorkerGlobalScope;
++
++// All methods, including destruction of the bound remote, run on the original
++// renderer thread. Only a PendingRemote may cross from a creator to its worker.
++class CORE_EXPORT BraidProducerStream final {
++ public:
++  using Interface = mojom::blink::BraidProducerStream;
++  static bool Enabled();
++  static std::shared_ptr<BraidProducerStream> From(ExecutionContext*);
++  static void RefuseFrom(ExecutionContext*, const char* reason);
++  static void RefuseWorklet(const std::shared_ptr<BraidProducerStream>& owner);
++
++  BraidProducerStream() = default;
++  explicit BraidProducerStream(mojo::PendingRemote<Interface> sender);
++  BraidProducerStream(const BraidProducerStream&) = delete;
++  BraidProducerStream& operator=(const BraidProducerStream&) = delete;
++
++  void OpenDocument(const DocumentToken&, const DocumentInit&);
++  void DeliverToFrame(Document&);
++  void RetireDocument(const Document*);
++
++  void OpenWorker(WorkerGlobalScope&);
++  void BoundWorkerPolicy(WorkerGlobalScope&);
++  void EvaluatedWorker(bool success);
++  void RetireWorker(bool graceful);
++  void ContextDestroyed();
++
++  uint32_t Produce(ExecutionContext&, const Element* caller, uint32_t handoff);
++  void Returned(ExecutionContext&, uint32_t sequence, const char* recipient);
++  void Received(uint32_t handoff, bool report_only);
++  void Resource(uint64_t id, const char* phase);
++  void MessageSent(const String& id, const String& target);
++  void MessageReturned(const String& id);
++  void Refuse(const char* reason);
++  // The original token sent by Open, even when a retained sender is retired.
++  bool Matches(const String& generation) const;
++  void ChildRequested(ExecutionContext&, const DedicatedWorkerToken&);
++  void Lost();
++
++ private:
++  bool Matches(const ExecutionContext&) const;
++  bool IsOpen() const;
++  bool CanPublish() const { return !context_destroyed_ && IsOpen(); }
++  bool CheckDispatchesReturned();
++  void SendOpen(const std::string& generation);
++  void EnsureWorkerOpen(WorkerGlobalScope&);
++  void Retire();
++
++  mojo::Remote<Interface> pipe_;
++  mojo::PendingReceiver<Interface> receiver_;
++  std::optional<DocumentToken> document_;
++  String document_flavor_;
++  std::optional<WorkerToken> worker_;
++  String generation_;
++  String refusal_;
++  uint32_t produced_ = 0;
++  std::set<uint32_t> pending_dispatches_;
++  bool worker_created_ = false;
++  bool worker_policy_bound_ = false;
++  bool worker_evaluated_ = false;
++  bool context_destroyed_ = false;
++  bool retired_ = false;
++  bool lost_ = false;
++};
++
++}  // namespace blink
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_STREAM_H_
+diff --git a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc
+index 7ef1b6a..7a4b0a0 100644
+--- a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc
++++ b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_security_policy_violation_event_disposition.h"
+ 
+ #include "services/network/public/cpp/web_sandbox_flags.h"
+@@ -14,6 +16,8 @@
+ #include "third_party/blink/public/mojom/security_context/insecure_request_policy.mojom-blink.h"
+ #include "third_party/blink/renderer/bindings/core/v8/capture_source_location.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/dom/element.h"
++#include "third_party/blink/renderer/core/dom/shadow_root.h"
+ #include "third_party/blink/renderer/core/events/security_policy_violation_event.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/execution_context/security_context.h"
+@@ -37,6 +41,29 @@
+ #include "third_party/blink/renderer/core/frame/csp/fixture_async_work.h"
+ 
+ namespace blink {
++namespace {
++
++// Sample the actual dispatch target before listeners can remove, adopt, or
++// reparent it. AtPhase subsequently checks this very receiver and event.
++const char* BraidRecipient(EventTarget& receiver, ExecutionContext& context) {
++  if (auto* node = receiver.ToNode()) {
++    if (node->IsDocumentNode())
++      return "document";
++    if (!node->IsElementNode())
++      return nullptr;
++    if (auto* shadow = node->ContainingShadowRoot()) {
++      if (shadow->IsUserAgent())
++        return nullptr;
++      return shadow->IsOpen() ? "open-shadow-element" : "closed-shadow-element";
++    }
++    return "element";
++  }
++  return &receiver == DynamicTo<WorkerGlobalScope>(&context) ? "worker"
++                                                             : nullptr;
++}
++
++}  // namespace
++
+ std::shared_ptr<FixtureAsyncWork> FixtureAsyncWork::From(ExecutionContext* ctx) {
+   if(!ctx || !ctx->IsWindow() || ctx->IsContextDestroyed())return {};
+   return static_cast<ExecutionContextCSPDelegate&>(ctx->GetContentSecurityPolicyDelegate()).fixture_async;
+@@ -47,6 +74,19 @@ ExecutionContextCSPDelegate::ExecutionContextCSPDelegate(
+     ExecutionContext& execution_context)
+     : execution_context_(&execution_context) {}
+ 
++ExecutionContextCSPDelegate* ExecutionContextCSPDelegate::ForBraidWindowReuse()
++    const {
++  auto* next =
++      MakeGarbageCollected<ExecutionContextCSPDelegate>(*execution_context_);
++  // The selected fixtures keep exactly the enrollment and refusal state they
++  // had on the reused window. Only the journal assigns a new producer.
++  next->SetFixtureProbe(fixture_probe_, fixture_check_);
++  next->fixture_async = fixture_async;
++  next->document_receipts = document_receipts;
++  next->braid_stream = std::make_shared<BraidProducerStream>();
++  return next;
++}
++
+ void ExecutionContextCSPDelegate::Trace(Visitor* visitor) const {
+   visitor->Trace(execution_context_);
+   ContentSecurityPolicyDelegate::Trace(visitor);
+@@ -180,7 +220,8 @@ void ExecutionContextCSPDelegate::DispatchViolationEvent(
+     const SecurityPolicyViolationEventInit& violation_data,
+     Element* element) {
+   auto credit = fixture_probe_ ? fixture_probe_->Root() : std::nullopt;
+-  Document* const original = credit || document_receipts ? GetDocument() : nullptr;
++  Document* const original =
++      credit || document_receipts || braid_stream ? GetDocument() : nullptr;
+   uint32_t sequence = 0;
+   if (document_receipts) {
+     const bool enforced_inline_style = violation_data.effectiveDirective() == "style-src-elem" &&
+@@ -188,13 +229,23 @@ void ExecutionContextCSPDelegate::DispatchViolationEvent(
+         violation_data.disposition().AsEnum() == V8SecurityPolicyViolationEventDisposition::Enum::kEnforce;
+     sequence = document_receipts->Produce(original, enforced_inline_style);
+   }
++  uint32_t producer_sequence = 0;
++  if (braid_stream) {
++    // An old CSP can still call its old delegate after secure window reuse.
++    if (this != &execution_context_->GetContentSecurityPolicyDelegate())
++      braid_stream->Lost();
++    producer_sequence = braid_stream->Produce(
++        *execution_context_, element,
++        BraidProducerHandoff::For(execution_context_.Get()));
++  }
+   execution_context_->GetTaskRunner(TaskType::kNetworking)
+       ->PostTask(
+           FROM_HERE,
+           blink::BindOnce(&ExecutionContextCSPDelegate::DispatchViolationEventInternal,
+                    WrapPersistent(this), WrapPersistent(&violation_data),
+                    WrapPersistent(element), std::move(credit), WrapWeakPersistent(original),
+-                   original != nullptr, fixture_check_, document_receipts, sequence));
++                   original != nullptr, fixture_check_, document_receipts, sequence,
++                   braid_stream, producer_sequence));
+ }
+ 
+ void ExecutionContextCSPDelegate::PostViolationReport(
+@@ -319,7 +370,8 @@ void ExecutionContextCSPDelegate::DispatchViolationEventInternal(
+     const SecurityPolicyViolationEventInit* violation_data,
+     Element* element, std::optional<braid::probe::Scope::Credit> credit,
+     Document* original, bool had_document, CspFixtureAttempt::Check check,
+-    std::shared_ptr<BraidDocumentReceipts> receipts, uint32_t sequence) {
++    std::shared_ptr<BraidDocumentReceipts> receipts, uint32_t sequence,
++    std::shared_ptr<BraidProducerStream> producer, uint32_t producer_sequence) {
+   // Worklets don't support Events in general.
+   if (execution_context_->IsWorkletGlobalScope())
+     return;
+@@ -339,8 +391,19 @@ void ExecutionContextCSPDelegate::DispatchViolationEventInternal(
+   DCHECK(event.bubbles());
+ 
+   auto dispatch = [&](EventTarget& receiver) {
+-    if ((!sequence && (!credit || !check)) || execution_context_->IsContextDestroyed() ||
++    auto foreign_receiver = [&] {
++      auto* node = receiver.ToNode();
++      auto* owner = receiver.GetExecutionContext();
++      return (owner && owner != execution_context_.Get()) ||
++             (node && &node->GetDocument() != original);
++    };
++    if (producer_sequence && foreign_receiver())
++      producer->Refuse("foreign-adopted-receiver");
++    if ((!sequence && !producer_sequence && (!credit || !check)) ||
++        execution_context_->IsContextDestroyed() ||
+         ((had_document && !original) || GetDocument() != original)) {
++      if (producer_sequence)
++        producer->Lost();
+       receiver.DispatchEvent(event);  // Do not suppress normal browser behavior.
+       return;  // Unconfirmed fixture credits fail on destruction.
+     }
+@@ -349,17 +412,36 @@ void ExecutionContextCSPDelegate::DispatchViolationEventInternal(
+     Target target = Target::kDocument;
+     if (sequence && &receiver != original)
+       target = element && element->IsInShadowTree() ? Target::kShadowElement : Target::kElement;
++    const char* recipient = producer_sequence
++                                ? BraidRecipient(receiver, *execution_context_)
++                                : nullptr;
+     receiver.DispatchEvent(event);
+     if (credit && attempt.matched()) credit->Completed();
++    const bool original_return =
++        attempt.observed_once() && event.isTrusted() &&
++        GetDocument() == original && !execution_context_->IsContextDestroyed();
+     if (sequence) {
+       // AtPhase compares the actual native event and dispatch node, before
+       // DOM listener retargeting. Recheck after user code (which can navigate).
+-      if (attempt.observed_once() && event.isTrusted() && GetDocument() == original &&
+-          !execution_context_->IsContextDestroyed())
++      if (original_return)
+         receipts->Returned(original, sequence, target);
+       else
+         receipts->Lost();
+     }
++    if (producer_sequence) {
++      if (foreign_receiver()) {
++        producer->Refuse("foreign-adopted-receiver");
++      } else if (!recipient) {
++        producer->Refuse("unsupported-csp-recipient");
++      } else if (original_return && producer == braid_stream &&
++                 receiver.GetExecutionContext() == execution_context_.Get() &&
++                 &execution_context_->GetContentSecurityPolicyDelegate() ==
++                     this) {
++        producer->Returned(*execution_context_, producer_sequence, recipient);
++      } else {
++        producer->Lost();
++      }
++    }
+   };
+   if (auto* document = GetDocument()) {
+     if (element && element->isConnected() && element->GetDocument() == document)
+@@ -368,6 +450,8 @@ void ExecutionContextCSPDelegate::DispatchViolationEventInternal(
+       dispatch(*document);
+   } else if (auto* scope = DynamicTo<WorkerGlobalScope>(*execution_context_)) {
+     dispatch(*scope);
++  } else if (producer_sequence) {
++    producer->Lost();
+   }
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h
+index 840bffd..e4f5072 100644
+--- a/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h
++++ b/third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h
+@@ -11,6 +11,7 @@
+ 
+ namespace blink {
+ class BraidDocumentReceipts;
++class BraidProducerStream;
+ 
+ class Document;
+ class ExecutionContext;
+@@ -21,6 +22,7 @@ class ExecutionContextCSPDelegate final
+       public ContentSecurityPolicyDelegate {
+  public:
+   explicit ExecutionContextCSPDelegate(ExecutionContext&);
++  ExecutionContextCSPDelegate* ForBraidWindowReuse() const;
+ 
+   // Only native tests install this enrollment; it does not enroll other delegates.
+   void SetFixtureProbe(std::shared_ptr<braid::probe::Scope> scope, CspFixtureAttempt::Check check) {
+@@ -31,6 +33,7 @@ class ExecutionContextCSPDelegate final
+   bool HasFixtureProbe() const { return fixture_probe_ || document_receipts; }
+   void Trace(Visitor*) const override;
+   std::shared_ptr<BraidDocumentReceipts> document_receipts;
++  std::shared_ptr<BraidProducerStream> braid_stream;
+ 
+   // ContentSecurityPolicyDelegate overrides:
+   const SecurityOrigin* GetSecurityOrigin() override;
+@@ -67,7 +70,8 @@ class ExecutionContextCSPDelegate final
+   void DispatchViolationEventInternal(const SecurityPolicyViolationEventInit*,
+                                       Element*, std::optional<braid::probe::Scope::Credit>, Document*, bool,
+                                       CspFixtureAttempt::Check,
+-                                      std::shared_ptr<BraidDocumentReceipts>, uint32_t);
++                                      std::shared_ptr<BraidDocumentReceipts>, uint32_t,
++                                      std::shared_ptr<BraidProducerStream>, uint32_t);
+   std::shared_ptr<braid::probe::Scope> fixture_probe_;
+   CspFixtureAttempt::Check fixture_check_;
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index 8fbbbb6..dfe5673 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -90,6 +90,7 @@
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/csp/fixture_lifecycle_ingress.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ #include "third_party/blink/renderer/core/frame/document_policy_violation_report_body.h"
+ #include "third_party/blink/renderer/core/frame/dom_viewport.h"
+@@ -259,7 +260,12 @@ LocalDOMWindow::LocalDOMWindow(LocalFrame& frame, WindowAgent* agent)
+       token_(frame.GetLocalFrameToken()),
+       network_state_observer_(MakeGarbageCollected<NetworkStateObserver>(this)),
+       closewatcher_stack_(
+-          MakeGarbageCollected<CloseWatcher::WatcherStack>(this)) {}
++          MakeGarbageCollected<CloseWatcher::WatcherStack>(this)) {
++  if (BraidProducerStream::Enabled()) {
++    static_cast<ExecutionContextCSPDelegate&>(GetContentSecurityPolicyDelegate())
++        .braid_stream = std::make_shared<BraidProducerStream>();
++  }
++}
+ 
+ void LocalDOMWindow::BindContentSecurityPolicy() {
+   DCHECK(!GetContentSecurityPolicy()->IsBound());
+@@ -292,6 +298,10 @@ void LocalDOMWindow::ClearForReuse() {
+     soft_navigation_heuristics_->Shutdown();
+     soft_navigation_heuristics_ = nullptr;
+   }
++  if (auto stream = BraidProducerStream::From(this)) {
++    stream->RetireDocument(document_.Get());
++    RenewBraidCSPDelegateForWindowReuse();
++  }
+   document_ = nullptr;
+ 
+   WindowPerformance::ClearForWindowReuse(*this);
+@@ -314,6 +324,7 @@ LocalDOMWindow::BeginFixtureLifecycleIngress() {
+ }
+ 
+ void LocalDOMWindow::ResetWindowAgent(WindowAgent* agent) {
++  BraidProducerStream::RefuseFrom(this, "window-agent-reset");
+   if (fixture_lifecycle_ingress_) {
+     if (auto receipts = static_cast<ExecutionContextCSPDelegate&>(
+             GetContentSecurityPolicyDelegate()).document_receipts)
+@@ -965,8 +976,27 @@ Document* LocalDOMWindow::InstallNewDocument(const DocumentInit& init) {
+   DCHECK(!document_);
+   DCHECK_EQ(init.GetWindow(), this);
+ 
++  auto stream = BraidProducerStream::From(this);
++  if (stream && init.GetToken())
++    stream->OpenDocument(*init.GetToken(), init);
+   probe::WillCreateBraidDocument(GetFrame(), this, init.Url());
+   document_ = init.CreateDocument();
++  if (stream) {
++    if (!init.GetToken()) {
++      // ForceSynchronousDocumentInstall has no browser commit. A local token
++      // generated by Document::Token() is not proof of a matching RFH.
++      stream->OpenDocument(document_->Token(), init);
++      stream->Refuse("renderer-only-document");
++      if (auto* owner = GetFrame()->PagePopupOwner()) {
++        BraidProducerStream::RefuseFrom(owner->GetExecutionContext(),
++                                       "renderer-only-document");
++      }
++    } else if (*init.GetToken() != document_->Token()) {
++      stream->Lost();
++    }
++    if (init.IsInitialEmptyDocument() || !init.GetToken())
++      stream->DeliverToFrame(*document_);
++  }
+   if (fixture_lifecycle_ingress_) {
+     fixture_lifecycle_ingress_->BindOriginal(document_->Token().ToString());
+   }
+@@ -1188,6 +1218,8 @@ void LocalDOMWindow::FrameDestroyed() {
+   MainThreadDebugger::Instance(GetIsolate())
+       ->DidClearContextsForFrame(GetFrame());
+   DisconnectFromFrame();
++  if (auto stream = BraidProducerStream::From(this))
++    stream->RetireDocument(document());
+   if (fixture_lifecycle_ingress_) {
+     fixture_lifecycle_ingress_->Detach(document()->Token().ToString());
+     if (auto receipts = static_cast<ExecutionContextCSPDelegate&>(
+diff --git a/third_party/blink/renderer/core/loader/document_loader.cc b/third_party/blink/renderer/core/loader/document_loader.cc
+index c0929c0..dccca96 100644
+--- a/third_party/blink/renderer/core/loader/document_loader.cc
++++ b/third_party/blink/renderer/core/loader/document_loader.cc
+@@ -29,6 +29,7 @@
+ 
+ #include "third_party/blink/renderer/core/loader/document_loader.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ 
+ #include <algorithm>
+@@ -3041,7 +3042,20 @@ void DocumentLoader::CommitNavigation() {
+   }
+ 
+   LocalDOMWindow* previous_window = frame_->DomWindow();
++  // Synchronous about:blank and renderer-only replacement navigations can
++  // reuse the actual browser token for a distinct Blink Document. Do not
++  // allow either stream to account for that ambiguous lifetime.
++  bool braid_reused_token = false;
++  if (auto old = BraidProducerStream::From(previous_window)) {
++    braid_reused_token = previous_window->document() &&
++                         previous_window->document()->Token() == token_;
++    if (braid_reused_token)
++      old->Refuse("document-token-reused");
++  }
+   InitializeWindow(owner_document);
++  auto braid_document_stream = BraidProducerStream::From(frame_->DomWindow());
++  if (braid_document_stream && braid_reused_token)
++    braid_document_stream->Refuse("document-token-reused");
+ 
+   // If the navigation is cross-origin, clear the natural size.
+   if (RuntimeEnabledFeatures::ResponsiveIframesEnabled() && frame_->Owner()) {
+@@ -3417,6 +3431,15 @@ void DocumentLoader::CommitNavigation() {
+           delegate.document_receipts->DeliverToCommittedBroker(*document);
+       }
+     }
++    if (braid_document_stream && commit_reason_ != CommitReason::kInitialization) {
++      auto* window = document->domWindow();
++      if (window && window == frame_->DomWindow() &&
++          BraidProducerStream::From(window) == braid_document_stream) {
++        braid_document_stream->DeliverToFrame(*document);
++      } else {
++        braid_document_stream->Lost();
++      }
++    }
+     // TODO(dgozman): make DidCreateScriptContext notification call currently
+     // triggered by installing new document happen here, after commit.
+   }
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+index 2073337..ff4bcc1 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/workers/dedicated_worker.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink.h"
+ 
+ #include <optional>
+ #include <utility>
+@@ -158,6 +160,7 @@ DedicatedWorker::~DedicatedWorker() = default;
+ 
+ void DedicatedWorker::Dispose() {
+   DCHECK(!GetExecutionContext() || GetExecutionContext()->IsContextThread());
++  braid_producer_sender_.reset();  // If never transferred, the startup failed.
+   fixture_csp_producer_.reset();
+   context_proxy_->ParentObjectDestroyed();
+   factory_client_.reset();
+@@ -345,6 +348,8 @@ void DedicatedWorker::Start() {
+     RefuseFixtureWorker(
+         braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorker);
+   }
++  if (auto creator = BraidProducerStream::From(GetExecutionContext()))
++    creator->ChildRequested(*GetExecutionContext(), token_);
+   factory_client_->CreateWorkerHost(
+       token_, script_request_url_, credentials_mode,
+       WebFetchClientSettingsObject(*outside_fetch_client_settings_object_),
+@@ -358,6 +363,7 @@ void DedicatedWorker::EmulateStartForTesting() {
+ 
+ void DedicatedWorker::terminate() {
+   DCHECK(!GetExecutionContext() || GetExecutionContext()->IsContextThread());
++  braid_producer_sender_.reset();
+   fixture_csp_producer_.reset();
+   context_proxy_->TerminateGlobalScope();
+ }
+@@ -386,6 +392,20 @@ void DedicatedWorker::OnWorkerHostCreated(
+                           base::TimeTicks::Now() - start_time_);
+   DCHECK(!browser_interface_broker_);
+   browser_interface_broker_ = std::move(browser_interface_broker);
++  if (BraidProducerStream::Enabled()) {
++    if (browser_interface_broker_ && !braid_producer_sender_) {
++      // Use the child's actual browser broker. Only the unbound sender crosses
++      // to the worker. Dropping it before Open is a real failed handoff.
++      mojo::Remote<mojom::blink::BrowserInterfaceBroker> broker(
++          std::move(browser_interface_broker_));
++      broker->GetInterface(
++          braid_producer_sender_.InitWithNewPipeAndPassReceiver());
++      browser_interface_broker_ = broker.Unbind();
++    } else {
++      BraidProducerStream::RefuseFrom(GetExecutionContext(),
++                                     "worker-start-broker");
++    }
++  }
+   pending_dedicated_worker_host_ = std::move(dedicated_worker_host);
+   origin_ = blink::SecurityOrigin::CreateFromUrlOrigin(url::Origin(origin));
+ }
+@@ -415,6 +435,7 @@ void DedicatedWorker::OnScriptLoadStarted(
+ 
+ void DedicatedWorker::OnScriptLoadStartFailed() {
+   TRACE_EVENT("blink.worker", "DedicatedWorker::OnScriptLoadStartFailed");
++  braid_producer_sender_.reset();
+   fixture_csp_producer_.reset();  // Unresolved starts refuse, even on failure.
+   // Specify empty source code here because scripts will be fetched on the
+   context_proxy_->DidFailToFetchScript();
+@@ -516,6 +537,7 @@ void DedicatedWorker::ContinueStartInternal(
+       std::move(response_content_security_policies), std::move(document_policy),
+       std::move(coep_reporting_observer), std::move(dip_reporting_observer));
+   creation_params->fixture_csp_producer = std::move(fixture_csp_producer_);
++  creation_params->braid_producer_sender = std::move(braid_producer_sender_);
+   context_proxy_->StartWorkerGlobalScope(
+       std::move(creation_params), std::move(worker_main_script_load_params),
+       options_, script_url, *outside_fetch_client_settings_object_,
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.h b/third_party/blink/renderer/core/workers/dedicated_worker.h
+index e28673e..716d84f 100644
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.h
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.h
+@@ -17,6 +17,7 @@
+ #include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/frame/back_forward_cache_controller.mojom-blink-forward.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/frame/reporting_observer.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/worker/dedicated_worker_host.mojom-blink-forward.h"
+ #include "third_party/blink/public/platform/web_dedicated_worker.h"
+@@ -219,6 +220,7 @@ class CORE_EXPORT DedicatedWorker final
+ 
+   std::unique_ptr<WebDedicatedWorkerHostFactoryClient> factory_client_;
+   std::unique_ptr<FixtureWorkerCspProducer> fixture_csp_producer_;
++  mojo::PendingRemote<mojom::blink::BraidProducerStream> braid_producer_sender_;
+ 
+   // Used for tracking cross-debugger calls.
+   v8_inspector::V8StackTraceId v8_stack_trace_id_;
+diff --git a/third_party/blink/renderer/core/workers/global_scope_creation_params.h b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+index 3a81ef5..50cdaa2 100644
+--- a/third_party/blink/renderer/core/workers/global_scope_creation_params.h
++++ b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+@@ -21,6 +21,7 @@
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ #include "third_party/blink/public/mojom/blob/blob_url_store.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink-forward.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/frame/reporting_observer.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/loader/code_cache.mojom-blink-forward.h"
+ #include "third_party/blink/public/mojom/script/script_type.mojom-blink-forward.h"
+@@ -131,6 +132,7 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
+ 
+   mojom::blink::ScriptType script_type;
+   std::unique_ptr<FixtureWorkerCspProducer> fixture_csp_producer;
++  mojo::PendingRemote<mojom::blink::BraidProducerStream> braid_producer_sender;
+ 
+   String global_scope_name;
+   String user_agent;
+diff --git a/third_party/blink/renderer/core/workers/shared_worker.cc b/third_party/blink/renderer/core/workers/shared_worker.cc
+index aabe220..1193b9a 100644
+--- a/third_party/blink/renderer/core/workers/shared_worker.cc
++++ b/third_party/blink/renderer/core/workers/shared_worker.cc
+@@ -31,6 +31,7 @@
+ 
+ #include "third_party/blink/renderer/core/workers/shared_worker.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ 
+ #include <optional>
+ 
+@@ -246,6 +247,7 @@ SharedWorker* SharedWorker::CreateImpl(
+ 
+   // A connection can reuse a worker in another renderer. No local receipt
+   // can attest for that lifetime.
++  BraidProducerStream::RefuseFrom(window, "shared-worker-connect");
+   BraidDocumentReceipts::RefuseChild(window,
+       mojom::blink::BraidUntrackedChild::kSharedWorker);
+   RefuseFixtureWorker(
+diff --git a/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc b/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
+index 9bd20dc..e031545 100644
+--- a/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
++++ b/third_party/blink/renderer/core/workers/threaded_worklet_messaging_proxy.cc
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/core/origin_trials/origin_trial_context.h"
+ #include "third_party/blink/renderer/core/script/script.h"
+ #include "third_party/blink/renderer/core/workers/csp_fixture_workers.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/workers/global_scope_creation_params.h"
+ #include "third_party/blink/renderer/core/workers/threaded_worklet_object_proxy.h"
+ #include "third_party/blink/renderer/core/workers/worker_clients.h"
+@@ -55,6 +56,8 @@ void ThreadedWorkletMessagingProxy::Initialize(
+   }
+ 
+   // Some threaded worklets have no parent renderer execution context.
++  BraidProducerStream::RefuseWorklet(
++      BraidProducerStream::From(GetExecutionContext()));
+   RefuseFixtureWorker(
+       braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorklet);
+ 
+diff --git a/third_party/blink/renderer/core/workers/worker_global_scope.cc b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+index 8522289..9a8c0c9 100644
+--- a/third_party/blink/renderer/core/workers/worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_global_scope.cc
+@@ -75,6 +75,8 @@
+ #include "third_party/blink/renderer/core/trustedtypes/trusted_type_policy_factory.h"
+ #include "third_party/blink/renderer/core/url/dom_origin.h"
+ #include "third_party/blink/renderer/core/workers/csp_fixture_workers.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
+ #include "third_party/blink/renderer/core/workers/custom_event_message.h"
+ #include "third_party/blink/renderer/core/workers/global_scope_creation_params.h"
+ #include "third_party/blink/renderer/core/workers/installed_scripts_manager.h"
+@@ -767,6 +769,17 @@ void WorkerGlobalScope::RunWorkerScript() {
+     ScriptEvaluationResult result =
+         std::move(worker_script_)
+             ->RunScriptOnScriptStateAndReturnValue(script_state);
++    // Blink can report successful module evaluation while its promise is
++    // still pending. Do not promote an unresolved or rejected module graph.
++    if (auto stream = BraidProducerStream::From(this);
++        stream &&
++        worker_script_->GetScriptType() == mojom::blink::ScriptType::kModule &&
++        result.GetResultType() == ScriptEvaluationResult::ResultType::kSuccess) {
++      auto value = result.GetSuccessValue();
++      if (!value->IsPromise() ||
++          value.As<v8::Promise>()->State() != v8::Promise::kFulfilled)
++        stream->Refuse("worker-module-unsettled");
++    }
+     switch (worker_script_->GetScriptType()) {
+       case mojom::blink::ScriptType::kClassic:
+         is_success = result.GetResultType() ==
+@@ -810,6 +823,8 @@ void WorkerGlobalScope::RunWorkerScript() {
+   if (auto* producer = GetThread()->FixtureCspProducer()) {
+     producer->generation->TopLevelEvaluated(is_success);
+   }
++  if (auto stream = BraidProducerStream::From(this))
++    stream->EvaluatedWorker(is_success);
+   ReportingProxy().DidEvaluateTopLevelScript(is_success, result);
+ 
+   if (debugger && stack_id_) {
+@@ -940,6 +955,12 @@ WorkerGlobalScope::WorkerGlobalScope(
+       ukm_source_id_(creation_params->ukm_source_id),
+       top_level_frame_security_origin_(
+           std::move(creation_params->top_level_frame_security_origin)) {
++  if (BraidProducerStream::Enabled()) {
++    auto& delegate =
++        static_cast<ExecutionContextCSPDelegate&>(GetContentSecurityPolicyDelegate());
++    delegate.braid_stream = std::make_shared<BraidProducerStream>(
++        std::move(creation_params->braid_producer_sender));
++  }
+   // Workers should always maintain the default world of an isolate.
+   CHECK(creation_params->is_default_world_of_isolate);
+   TRACE_EVENT("blink.worker", "WorkerGlobalScope::WorkerGlobalScope");
+diff --git a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
+index 30abb0c..fd2989b 100644
+--- a/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worker_or_worklet_global_scope.cc
+@@ -24,6 +24,7 @@
+ #include "third_party/blink/renderer/core/dom/events/event_queue.h"
+ #include "third_party/blink/renderer/core/execution_context/agent.h"
+ #include "third_party/blink/renderer/core/frame/csp/execution_context_csp_delegate.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/deprecation/deprecation.h"
+ #include "third_party/blink/renderer/core/frame/policy_container.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+@@ -140,6 +141,8 @@ class OutsideSettingsCSPDelegate final
+ 
+     // This delegate can either drop the event or forward it to a different
+     // producer via a separate proxy. Never credit it as a worker DOM dispatch.
++    BraidProducerStream::RefuseFrom(global_scope_for_reporting_.Get(),
++                                   "worker-outside-settings");
+     RefuseFixtureWorker(
+         braid::probe::WorkerCspLedger::Refusal::kOutsideSettingsDispatch);
+ 
+@@ -172,6 +175,8 @@ class OutsideSettingsCSPDelegate final
+                            bool use_reporting_api) override {
+     DCHECK_CALLED_ON_VALID_THREAD(worker_thread_checker_);
+     // TODO(crbug/929370): Support POSTing violation reports from a Worker.
++    BraidProducerStream::RefuseFrom(global_scope_for_reporting_.Get(),
++                                   "worker-outside-settings");
+   }
+ 
+   void Count(WebFeature feature) override {
+@@ -596,6 +601,8 @@ void WorkerOrWorkletGlobalScope::InitContentSecurityPolicyFromVector(
+ void WorkerOrWorkletGlobalScope::BindContentSecurityPolicyToExecutionContext() {
+   DCHECK(IsContextThread());
+   if (auto* worker = DynamicTo<WorkerGlobalScope>(this)) {
++    if (auto stream = BraidProducerStream::From(worker))
++      stream->BoundWorkerPolicy(*worker);
+     if (auto* producer = worker->GetThread()->FixtureCspProducer()) {
+       if (auto scope = producer->generation->Bind()) {
+         producer->generation->RecordToken(worker->GetWorkerToken().ToString());
+diff --git a/third_party/blink/renderer/core/workers/worker_thread.cc b/third_party/blink/renderer/core/workers/worker_thread.cc
+index 9209f54..7d4fca3 100644
+--- a/third_party/blink/renderer/core/workers/worker_thread.cc
++++ b/third_party/blink/renderer/core/workers/worker_thread.cc
+@@ -45,6 +45,7 @@
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.h"
+ #include "third_party/blink/renderer/core/execution_context/agent.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/policy_container.h"
+ #include "third_party/blink/renderer/core/inspector/console_message_storage.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_issue_storage.h"
+@@ -688,6 +689,10 @@ void WorkerThread::InitializeOnWorkerThread(
+     }
+     global_scope_ =
+         CreateWorkerGlobalScope(std::move(global_scope_creation_params));
++    if (auto* worker = DynamicTo<WorkerGlobalScope>(GlobalScope())) {
++      if (auto stream = BraidProducerStream::From(worker))
++        stream->OpenWorker(*worker);
++    }
+     worker_scheduler_->InitializeOnWorkerThread(global_scope_);
+     worker_reporting_proxy_->DidCreateWorkerGlobalScope(GlobalScope());
+ 
+@@ -873,17 +878,25 @@ void WorkerThread::PerformShutdownOnWorkerThread() {
+     worker_inspector_controller_.Clear();
+   }
+ 
++  // Keep only the native pipe, never an Oilpan pointer, past isolate and
++  // backing-thread teardown. A forced termination cannot retire the stream.
++  auto braid_stream = BraidProducerStream::From(GlobalScope());
+   GlobalScope()->Dispose();
+   global_scope_ = nullptr;
+ 
+   console_message_storage_.Clear();
+   inspector_issue_storage_.Clear();
+ 
+-  if (IsOwningBackingThread()) {
++  const bool disposed_backing_thread = IsOwningBackingThread();
++  if (disposed_backing_thread) {
+     GetWorkerBackingThread().ShutdownOnBackingThread();
+   }
+   // We must not touch GetWorkerBackingThread() from now on.
+ 
++  if (braid_stream) {
++    braid_stream->RetireWorker(fixture_graceful && disposed_backing_thread);
++    braid_stream.reset();
++  }
+   if (fixture_csp_producer_) {
+     fixture_csp_producer_->generation->FinishDisposal(fixture_graceful);
+   }
+diff --git a/third_party/blink/renderer/core/workers/worker_thread_test.cc b/third_party/blink/renderer/core/workers/worker_thread_test.cc
+index 11d0f66..5a5d27e 100644
+--- a/third_party/blink/renderer/core/workers/worker_thread_test.cc
++++ b/third_party/blink/renderer/core/workers/worker_thread_test.cc
+@@ -5,17 +5,25 @@
+ #include "third_party/blink/renderer/core/workers/worker_thread.h"
+ 
+ #include <atomic>
++#include <limits>
+ #include <memory>
++#include <string>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/run_loop.h"
+ #include "base/synchronization/lock.h"
+ #include "base/synchronization/waitable_event.h"
++#include "base/test/scoped_command_line.h"
++#include "mojo/public/cpp/bindings/receiver.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink.h"
+ #include "third_party/blink/public/mojom/v8_cache_options.mojom-blink.h"
++#include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/core/events/security_policy_violation_event.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
+ #include "third_party/blink/renderer/core/inspector/worker_devtools_params.h"
+@@ -79,6 +87,86 @@ void QueueFixtureCspViolation(WorkerGlobalScope& worker) {
+       blocked, blocked, ResourceRequest::RedirectStatus::kNoRedirect));
+ }
+ 
++void DispatchBraidWorkerViolationAndWait(
++    WorkerThread& worker,
++    bool close_with_pending_dispatch = false) {
++  // Closing from the producing task discards the queued event. Otherwise
++  // wait behind its ordinary dispatch on the same networking queue.
++  base::WaitableEvent settled;
++  PostCrossThreadTask(
++      *worker.GetTaskRunner(TaskType::kNetworking), FROM_HERE,
++      CrossThreadBindOnce(
++          [](WorkerThread* thread, bool close, base::WaitableEvent* settled) {
++            auto* scope = To<WorkerGlobalScope>(thread->GlobalScope());
++            QueueFixtureCspViolation(*scope);
++            if (close) {
++              scope->close();
++              settled->Signal();
++              return;
++            }
++            thread->GetTaskRunner(TaskType::kNetworking)
++                ->PostTask(FROM_HERE,
++                           base::BindOnce(&base::WaitableEvent::Signal,
++                                          base::Unretained(settled)));
++          },
++          CrossThreadUnretained(&worker), close_with_pending_dispatch,
++          CrossThreadUnretained(&settled)));
++  settled.Wait();
++}
++
++class BraidTestHost : public mojom::blink::BrowserInterfaceBroker,
++                      public mojom::blink::BraidProducerStream {
++ public:
++  mojo::Receiver<mojom::blink::BrowserInterfaceBroker> broker{this};
++
++  void GetInterface(mojo::GenericPendingReceiver receiver) override {
++    if (auto pipe = receiver.As<mojom::blink::BraidProducerStream>())
++      BindStream(pipe.PassPipe());
++  }
++  void BindStream(mojo::ScopedMessagePipeHandle handle) {
++    ASSERT_FALSE(stream_.is_bound());
++    stream_.Bind(mojo::PendingReceiver<mojom::blink::BraidProducerStream>(
++        std::move(handle)));
++    stream_.set_disconnect_handler(
++        base::BindOnce(&BraidTestHost::Disconnected, base::Unretained(this)));
++  }
++  MOCK_METHOD(void, Open, (const String&), (override));
++  MOCK_METHOD(void, Produced, (uint32_t, const String&, uint32_t), (override));
++  MOCK_METHOD(void, Returned, (uint32_t, const String&), (override));
++  MOCK_METHOD(void, Received, (uint32_t, bool), (override));
++  MOCK_METHOD(void, Retire, (uint32_t), (override));
++  MOCK_METHOD(void, Lost, (), (override));
++  MOCK_METHOD(void, ChildRequested, (const String&), (override));
++  MOCK_METHOD(void, Resource, (uint64_t, const String&), (override));
++  MOCK_METHOD(void, MessageSent, (const String&, const String&), (override));
++  MOCK_METHOD(void, MessageReturned, (const String&), (override));
++  MOCK_METHOD(void, Refuse, (const String&), (override));
++  MOCK_METHOD(void, Disconnected, ());
++
++ private:
++  mojo::Receiver<mojom::blink::BraidProducerStream> stream_{this};
++};
++
++TEST(BraidProducerStreamTest, UnboundWorkletSendsOnlyAProcessRefusal) {
++  test::TaskEnvironment task_environment;
++  base::test::ScopedCommandLine switches;
++  switches.GetProcessCommandLine()->AppendSwitch("braid-csp-producer-journal");
++  testing::StrictMock<BraidTestHost> host;
++  auto* process_broker = Platform::Current()->GetBrowserInterfaceBroker();
++  ASSERT_TRUE(process_broker->SetBinderForTesting(
++      mojom::blink::BraidProducerStream::Name_,
++      base::BindRepeating(&BraidTestHost::BindStream, base::Unretained(&host))));
++  {
++    testing::InSequence order;
++    EXPECT_CALL(host, Refuse(String("untracked-worklet")));
++    EXPECT_CALL(host, Disconnected());
++  }
++  BraidProducerStream::RefuseWorklet(nullptr);
++  process_broker->SetBinderForTesting(mojom::blink::BraidProducerStream::Name_,
++                                      {});
++  base::RunLoop().RunUntilIdle();
++}
++
+ // This helper managers a child worker thread and a reporting proxy
+ // and ensures they stay alive for the duration of the test. The struct
+ // is created on the main thread, but its members are created and
+@@ -220,6 +308,72 @@ class WorkerThreadTest : public testing::Test {
+ 
+   ExitCode GetExitCode() { return worker_thread_->GetExitCodeForTesting(); }
+ 
++  enum class BraidWorkerControl { kReturned, kLateCallback, kClosePending };
++
++  void RunBraidProducerControl(BraidWorkerControl control) {
++    base::test::ScopedCommandLine switches;
++    switches.GetProcessCommandLine()->AppendSwitch("braid-csp-producer-journal");
++    testing::StrictMock<BraidTestHost> host;
++    const KURL script_url("http://fake.url/");
++    auto params = GlobalScopeCreationParams::CreateForWorkerForTesting(
++        security_origin_.get(), script_url);
++    params->browser_interface_broker = host.broker.BindNewPipeAndPassRemote();
++
++    // Access retained only on the worker. The test never keeps a Blink object
++    // past backing-thread shutdown or sends a Mojo Remote across threads.
++    std::shared_ptr<BraidProducerStream> retained;
++    std::string native_token;
++    EXPECT_CALL(*reporting_proxy_, DidCreateWorkerGlobalScope(_))
++        .WillOnce([&](WorkerOrWorkletGlobalScope* scope) {
++          native_token =
++              To<WorkerGlobalScope>(scope)->GetWorkerToken().ToString();
++          retained = BraidProducerStream::From(scope);
++          EXPECT_TRUE(retained &&
++                      retained->Matches(String::FromUtf8(native_token)));
++        });
++    EXPECT_CALL(*reporting_proxy_, WillEvaluateScriptMock());
++    EXPECT_CALL(*reporting_proxy_, DidEvaluateTopLevelScriptMock(true, _));
++    if (control == BraidWorkerControl::kClosePending)
++      EXPECT_CALL(*reporting_proxy_, DidCloseWorkerGlobalScope());
++    EXPECT_CALL(*reporting_proxy_, WillDestroyWorkerGlobalScope());
++    EXPECT_CALL(*reporting_proxy_, DidTerminateWorkerThread()).WillOnce([&] {
++      if (retained && control == BraidWorkerControl::kLateCallback)
++        retained->Resource(std::numeric_limits<uint64_t>::max(), "finish");
++      retained.reset();
++    });
++
++    EXPECT_CALL(host, Resource(_, _)).Times(testing::AnyNumber());
++    EXPECT_CALL(host, Resource(std::numeric_limits<uint64_t>::max(), _)).Times(0);
++    {
++      testing::InSequence order;
++      EXPECT_CALL(host, Open(_)).WillOnce([&](const String& token) {
++        EXPECT_EQ(token.Utf8(), native_token);
++      });
++      EXPECT_CALL(host, Produced(1, String("worker"), 0));
++      if (control == BraidWorkerControl::kClosePending) {
++        EXPECT_CALL(host, Refuse(String("unsettled-producer-retirement")));
++      } else {
++        EXPECT_CALL(host, Returned(1, String("worker")));
++        EXPECT_CALL(host, Retire(1));
++        if (control == BraidWorkerControl::kLateCallback)
++          EXPECT_CALL(host, Lost());
++      }
++      EXPECT_CALL(host, Disconnected());
++    }
++    worker_thread_->Start(std::move(params),
++                          WorkerBackingThreadStartupData::CreateDefault(),
++                          std::make_unique<WorkerDevToolsParams>());
++    RunWorkerToplevelScriptForTesting(*worker_thread_, security_origin_.get(),
++                                      "// original worker", script_url);
++    reporting_proxy_->WaitUntilDidEvaluateTopLevelScript();
++    DispatchBraidWorkerViolationAndWait(
++        *worker_thread_, control == BraidWorkerControl::kClosePending);
++    worker_thread_->Terminate();
++    worker_thread_->WaitForShutdownForTesting();
++    EXPECT_EQ(ExitCode::kGracefullyTerminated, GetExitCode());
++    base::RunLoop().RunUntilIdle();
++  }
++
+   test::TaskEnvironment task_environment_;
+   scoped_refptr<const SecurityOrigin> security_origin_;
+   std::unique_ptr<MockWorkerReportingProxy> reporting_proxy_;
+@@ -256,6 +410,18 @@ TEST_F(WorkerThreadTest, ShouldTerminateScriptExecution) {
+             worker_thread_->ShouldTerminateScriptExecution());
+ }
+ 
++TEST_F(WorkerThreadTest, BraidProducerRetiresAfterOriginalWorkerDispatch) {
++  RunBraidProducerControl(BraidWorkerControl::kReturned);
++}
++
++TEST_F(WorkerThreadTest, BraidProducerLateResourcePoisonsRetiredWorker) {
++  RunBraidProducerControl(BraidWorkerControl::kLateCallback);
++}
++
++TEST_F(WorkerThreadTest, BraidProducerSelfCloseRefusesPendingDispatch) {
++  RunBraidProducerControl(BraidWorkerControl::kClosePending);
++}
++
+ TEST_F(WorkerThreadTest, FixtureCspRunsOnOriginalWorkerBeforeGracefulDisposal) {
+   using Ledger = braid::probe::WorkerCspLedger;
+   auto ledger = std::make_shared<Ledger>();
+@@ -297,23 +463,7 @@ TEST_F(WorkerThreadTest, FixtureCspRunsOnOriginalWorkerBeforeGracefulDisposal) {
+                                     "// CSP fixture worker", script_url);
+   reporting_proxy_->WaitUntilDidEvaluateTopLevelScript();
+ 
+-  // The two closures and the CSP notification share the networking queue.
+-  // Enqueue the barrier from the first closure, after CSP has posted.
+-  base::WaitableEvent settled;
+-  PostCrossThreadTask(
+-      *worker_thread_->GetTaskRunner(TaskType::kNetworking), FROM_HERE,
+-      CrossThreadBindOnce(
+-          [](WorkerThread* thread, base::WaitableEvent* settled) {
+-            QueueFixtureCspViolation(
+-                *To<WorkerGlobalScope>(thread->GlobalScope()));
+-            thread->GetTaskRunner(TaskType::kNetworking)
+-                ->PostTask(FROM_HERE,
+-                           base::BindOnce(&base::WaitableEvent::Signal,
+-                                          base::Unretained(settled)));
+-          },
+-          CrossThreadUnretained(worker_thread_.get()),
+-          CrossThreadUnretained(&settled)));
+-  settled.Wait();
++  DispatchBraidWorkerViolationAndWait(*worker_thread_);
+   EXPECT_EQ(1u, matches.load());
+   worker_thread_->Terminate();
+   worker_thread_->WaitForShutdownForTesting();
+@@ -343,19 +493,8 @@ TEST_F(WorkerThreadTest, FixtureCspWorkerCloseWithQueuedDispatchRefuses) {
+                                     "// CSP fixture worker", script_url);
+   reporting_proxy_->WaitUntilDidEvaluateTopLevelScript();
+ 
+-  base::WaitableEvent closing;
+-  PostCrossThreadTask(
+-      *worker_thread_->GetTaskRunner(TaskType::kNetworking), FROM_HERE,
+-      CrossThreadBindOnce(
+-          [](WorkerThread* thread, base::WaitableEvent* closing) {
+-            auto* worker = To<WorkerGlobalScope>(thread->GlobalScope());
+-            QueueFixtureCspViolation(*worker);
+-            worker->close();
+-            closing->Signal();
+-          },
+-          CrossThreadUnretained(worker_thread_.get()),
+-          CrossThreadUnretained(&closing)));
+-  closing.Wait();
++  DispatchBraidWorkerViolationAndWait(*worker_thread_,
++                                      /*close_with_pending_dispatch=*/true);
+   worker_thread_->Terminate();
+   worker_thread_->WaitForShutdownForTesting();
+   EXPECT_EQ(Ledger::Refusal::kUnsettledDispatch, ledger.SealAndCheckTerminal());
+diff --git a/third_party/blink/renderer/core/workers/worklet.cc b/third_party/blink/renderer/core/workers/worklet.cc
+index aa18274..3c1eb3e 100644
+--- a/third_party/blink/renderer/core/workers/worklet.cc
++++ b/third_party/blink/renderer/core/workers/worklet.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/core/workers/worklet.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_document_receipts.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ 
+ #include <optional>
+ 
+@@ -33,7 +34,8 @@ namespace blink {
+ 
+ Worklet::Worklet(LocalDOMWindow& window)
+     : ExecutionContextLifecycleObserver(&window),
+-      module_responses_map_(MakeGarbageCollected<WorkletModuleResponsesMap>()) {
++      module_responses_map_(MakeGarbageCollected<WorkletModuleResponsesMap>()),
++      braid_owner_(BraidProducerStream::From(&window)) {
+   DCHECK(IsMainThread());
+ }
+ 
+@@ -89,6 +91,7 @@ ScriptPromise<IDLUndefined> Worklet::addModule(
+   }
+ 
+   // Refuse before posting work, including main-thread worklets.
++  BraidProducerStream::RefuseWorklet(braid_owner_);
+   BraidDocumentReceipts::RefuseChild(GetExecutionContext(),
+       mojom::blink::BraidUntrackedChild::kWorklet);
+   RefuseFixtureWorker(
+diff --git a/third_party/blink/renderer/core/workers/worklet.h b/third_party/blink/renderer/core/workers/worklet.h
+index 0932e8a..986a914 100644
+--- a/third_party/blink/renderer/core/workers/worklet.h
++++ b/third_party/blink/renderer/core/workers/worklet.h
+@@ -5,6 +5,8 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_WORKLET_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_WORKLET_H_
+ 
++#include <memory>
++
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_request_credentials.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+@@ -19,6 +21,7 @@
+ 
+ namespace blink {
+ 
++class BraidProducerStream;
+ class LocalDOMWindow;
+ class WorkletOptions;
+ 
+@@ -100,6 +103,7 @@ class CORE_EXPORT Worklet : public ScriptWrappable,
+   // on their insertion order. Access to this map should be thread-safe."
+   // https://drafts.css-houdini.org/worklets/#module-responses-map
+   Member<WorkletModuleResponsesMap> module_responses_map_;
++  const std::shared_ptr<BraidProducerStream> braid_owner_;
+ 
+   // Keeps track of pending tasks from addModule() call.
+   HeapHashSet<Member<WorkletPendingTasks>> pending_tasks_set_;
+diff --git a/third_party/blink/renderer/core/workers/worklet_global_scope.cc b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+index e47f479..d53abd7 100644
+--- a/third_party/blink/renderer/core/workers/worklet_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/worklet_global_scope.cc
+@@ -18,6 +18,7 @@
+ #include "third_party/blink/renderer/core/execution_context/agent.h"
+ #include "third_party/blink/renderer/core/frame/frame_console.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/inspector/console_message.h"
+ #include "third_party/blink/renderer/core/inspector/console_message_storage.h"
+@@ -112,6 +113,9 @@ WorkletGlobalScope::WorkletGlobalScope(
+           creation_params->cross_origin_isolated_capability),
+       parent_is_isolated_context_(creation_params->parent_is_isolated_context),
+       browser_interface_broker_proxy_(this) {
++  if (frame_)
++    BraidProducerStream::RefuseWorklet(
++        BraidProducerStream::From(frame_->DomWindow()));
+   RefuseFixtureWorker(
+       braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorklet);
+   DCHECK((thread_type_ == ThreadType::kMainThread && frame_) ||
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker.cc b/third_party/blink/renderer/modules/service_worker/service_worker.cc
+index 6c3a700..fd6013b 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker.cc
+@@ -43,6 +43,7 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_service_worker_state.h"
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/messaging/blink_transferable_message.h"
+ #include "third_party/blink/renderer/core/messaging/message_port.h"
+@@ -102,6 +103,10 @@ void ServiceWorker::postMessage(ScriptState* script_state,
+   msg.sender_agent_cluster_id = GetExecutionContext()->GetAgentClusterID();
+   msg.locked_to_sender_agent_cluster = msg.message->IsLockedToAgentCluster();
+ 
++  // Posting can restart a stopped service worker, whose new global is chosen
++  // by the browser. The sender cannot identify that lifetime here.
++  BraidProducerStream::RefuseFrom(ExecutionContext::From(script_state),
++                                 "service-worker-message");
+   // Defer postMessage() from a prerendered page until page activation.
+   // https://wicg.github.io/nav-speculation/prerendering.html#patch-service-workers
+   if (GetExecutionContext()->IsWindow()) {
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_container.cc b/third_party/blink/renderer/modules/service_worker/service_worker_container.cc
+index 44b8b44..e7d1878 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_container.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_container.cc
+@@ -62,6 +62,7 @@
+ #include "third_party/blink/renderer/core/script/script.h"
+ #include "third_party/blink/renderer/core/script_type_names.h"
+ #include "third_party/blink/renderer/core/workers/csp_fixture_workers.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h"
+ #include "third_party/blink/renderer/modules/event_target_modules.h"
+ #include "third_party/blink/renderer/modules/service_worker/service_worker.h"
+@@ -480,6 +481,7 @@ ServiceWorkerContainer::registerServiceWorker(
+       WebServiceWorkerErrorTraitsForUpdate>>(resolver);
+ 
+   // Registration can create or reuse a producer outside this renderer.
++  BraidProducerStream::RefuseFrom(execution_context, "service-worker-register");
+   RefuseFixtureWorker(
+       braid::probe::WorkerCspLedger::Refusal::kUnsupportedWorker);
+   // Defer register() from a prerendered page until page activation.
+diff --git a/third_party/blink/renderer/modules/service_worker/service_worker_registration.cc b/third_party/blink/renderer/modules/service_worker/service_worker_registration.cc
+index 65c76a8..e08ee8d 100644
+--- a/third_party/blink/renderer/modules/service_worker/service_worker_registration.cc
++++ b/third_party/blink/renderer/modules/service_worker/service_worker_registration.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/service_worker/service_worker_registration.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ 
+ #include <utility>
+ 
+@@ -293,6 +294,7 @@ ScriptPromise<ServiceWorkerRegistration> ServiceWorkerRegistration::update(
+           script_state);
+ 
+   // Defer update() from a prerendered page until page activation.
++  BraidProducerStream::RefuseFrom(execution_context, "service-worker-update");
+   // https://wicg.github.io/nav-speculation/prerendering.html#patch-service-workers
+   if (GetExecutionContext()->IsWindow()) {
+     Document* document = To<LocalDOMWindow>(GetExecutionContext())->document();

@@ -16,7 +16,7 @@ third_party/ninja/ninja -C out/CspProbe -j2 blink_unittests chrome
 unshare --user --map-current-user --net timeout 30 out/CspProbe/blink_unittests --gtest_filter=ContentSecurityPolicyTest.FixtureLocalCaptureIsNotBrowserCutoff --test-launcher-jobs=1 --test-launcher-retry-limit=0 --test-launcher-print-test-stdio=always
 ```
 
-Run builds under a storage monitor. On the Linux qualification host verify `/dev/sdb1` Btrfs on `/mnt/perok`; stop on ENOSPC, below 60 GiB free, or both below 128 MiB device-unallocated **and** below 600 MiB logical DUP metadata headroom. Retain build intermediates while developing the pair.
+Run builds under a storage monitor. Verify that the build directory is on the operator-approved Btrfs filesystem and subvolume before writing to it; a device letter alone does not identify the volume. Stop on ENOSPC, below 60 GiB free, or both below 128 MiB device-unallocated **and** below 600 MiB logical DUP metadata headroom. Retain build intermediates while developing the pair.
 
 In a separate Playwright checkout at `606ecd8b34bac100db32561b6278ffd76e5eb3cd` (`v1.64.0`), after the helper has applied `driver-launch.patch`, run `npm ci --ignore-scripts --no-audit --no-fund` then `GOMAXPROCS=2 node utils/build/build.js --disable-install` with a private npm cache and `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`. Do not substitute Playwright's default browser.
 
@@ -46,6 +46,19 @@ With the same admitted pair, environment and loopback-down namespace, run `timeo
 `Audits.reserveBraidDocument({epoch, frameId})` on the original private page session returns a one-use reservation for the next mapped HTML document in the specified root or immediate local child frame. Reserve before navigating. The renderer installs its delegate before `DocumentInit::CreateDocument`, and binds the created document before initialization. Only pending reservation state transfers across an agent replacement; an old receipt must never transfer. Read the actual document token and completed dispatch using `Audits.readBraidDispatch` on the same logical session. Test with `timeout 40 node "$FIXTURE/navigation-control.mjs"` in the offline fixture namespace. The controls target the fixed fixture origin and don't attest the seed page, arbitrary origins, blocked or abandoned navigations, browser-wide ingress, or final disposal. Don't use this method as the packaged adapter's `drain` or `cutoff` implementation.
 
 The [browser-session fence transport](browser-fence.md) binds the original document inventory and signed checkpoint across context disposal. It is refusal-only.
+
+The optional [last-target document receipt](document-receipts.md) carries one
+original Blink delegate's production and dispatch returns on a separate
+browser-owned pipe. Its control requires a genuine retirement and a signed
+terminal record from the original browser. It is not a packaged adapter.
+
+The [producer journal](producer-journal.md) follows original document and
+worker lifetimes across the browser, including browser-origin CSP reporting
+and consuming reads on bounded, unbuffered fetch responses.
+It refuses full script enrollment at the original host birth; a bounded CSP
+receipt cannot arm a clean terminal signature. Only an eligible head can use
+Chrome's original ordinary close witness. A refused run instead needs the
+specific authenticated veto and clean absence of a terminal record at EOF.
 
 For the stricter opt-in load receipt and why it cannot close a general scriptable document, see [promise and host publication](reaction-boundary.md).
 

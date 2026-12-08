@@ -387,7 +387,10 @@ public sealed class PostgresFixture : IAsyncLifetime
         var database = $"braid_case_{Guid.NewGuid():N}";
         await using var bootstrap = await OpenBootstrapAsync();
         await using (var create = new NpgsqlCommand($"CREATE DATABASE {database} OWNER braid_migrator", bootstrap))
-            await create.ExecuteNonQueryAsync();
+        {
+            if (native is null) await create.ExecuteNonQueryAsync();
+            else await ExecuteNativeCaseCreationAsync(create);
+        }
         if (!caseDatabases.TryAdd(database, 0))
             throw new InvalidOperationException("The newly created PostgreSQL case database was already registered.");
         PostgresCase? test = null;
@@ -457,6 +460,23 @@ public sealed class PostgresFixture : IAsyncLifetime
             }
             throw;
         }
+    }
+
+    internal static async Task ExecuteNativeCaseCreationAsync(NpgsqlCommand create, CancellationToken cancellationToken = default)
+    {
+        // Copying the template database can be slow on Windows. Bound the whole operation,
+        // and keep lock waits within the ordinary command budget on this unpooled bootstrap session.
+        const int creationSeconds = 90;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(creationSeconds));
+        await using var limitLocks = new NpgsqlCommand("""
+            SELECT pg_catalog.set_config('lock_timeout', '15s', false)
+            FROM pg_catalog.pg_settings
+            WHERE name = 'lock_timeout' AND (setting::int = 0 OR setting::int > 15000)
+            """, create.Connection);
+        await limitLocks.ExecuteNonQueryAsync(deadline.Token);
+        create.CommandTimeout = creationSeconds;
+        await create.ExecuteNonQueryAsync(deadline.Token);
     }
 
     internal string ChatApproverConnectionString(PostgresCase test)
@@ -645,7 +665,7 @@ public sealed class PostgresFixture : IAsyncLifetime
         MaxPoolSize = 1,
         // Windows creates a backend process for each connection; keep this setup
         // allowance separate from query/lock deadlines and the Docker transport.
-        Timeout = native is null ? 3 : 15,
+        Timeout = native is null ? 3 : NativePostgresTestHost.ConnectionTimeoutSeconds,
         CommandTimeout = 15,
         Enlist = false,
         Multiplexing = false,

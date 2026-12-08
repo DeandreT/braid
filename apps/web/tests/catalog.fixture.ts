@@ -3,6 +3,18 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  nativeProject,
+  diagnosticProject,
+  preflightProject,
+} from "../../../tools/catalog-browser/qualify-native-csp.mjs";
+import {
+  preparePackagedBrowser,
+  reconcileCatalogOwners,
+  type CatalogContextFactory,
+  type PackagedBrowser,
+} from "../../../tools/catalog-browser/packaged-runner.mjs";
 import type { components } from "../src/api/generated";
 import {
   organizationContext,
@@ -308,6 +320,7 @@ export class CatalogOwner {
   private failure?: Error;
   private commands = 0;
   private busy = false;
+  private closing?: Promise<void>;
 
   constructor(operator: string, config: string) {
     this.child = spawn(process.execPath, [operator, "--config", config], {
@@ -395,13 +408,21 @@ export class CatalogOwner {
       createHash("sha256").update(bytes).digest("hex") === ready.manifestSha256,
       "manifest hash differs from ready response",
     );
-    this.manifest = manifest(JSON.parse(bytes.toString("utf8")), origin);
+    const validated = manifest(JSON.parse(bytes.toString("utf8")), origin);
     requireFixture(
-      this.manifest.fixtureId === ready.fixtureId,
+      validated.fixtureId === ready.fixtureId && !this.closing && !this.failure,
       "manifest fixture identity differs",
     );
+    this.manifest = validated;
   }
   async control(action: Action, profile?: ReadProfile): Promise<Ack> {
+    requireFixture(!this.closing, "operator teardown has started");
+    return this.sendControl(action, profile);
+  }
+  private async sendControl(
+    action: Action,
+    profile?: ReadProfile,
+  ): Promise<Ack> {
     requireFixture(
       !this.busy && ++this.commands <= 64,
       "controls must be serialized and bounded to64",
@@ -497,10 +518,19 @@ export class CatalogOwner {
       this.busy = false;
     }
   }
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return (this.closing ??= this.finish());
+  }
+  private async finish(): Promise<void> {
     let failure: unknown = this.failure;
     try {
-      if (!this.failure && this.manifest) await this.control("shutdown");
+      if (this.busy || this.pending) {
+        // A lost setup/control cannot authorize queuing a second request.
+        // Unblock the caller, then give the original operator EOF to reconcile.
+        this.fail("operator setup or control interrupted by teardown");
+        failure ??= this.failure;
+      } else if (!this.failure && this.manifest)
+        await this.sendControl("shutdown");
     } catch (error) {
       failure = error;
     }
@@ -525,6 +555,13 @@ export class CatalogOwner {
         exit.code === 0 && exit.signal === null,
         "operator cleanup exit was not successful",
       );
+    } catch (error) {
+      if (failure)
+        throw new AggregateError(
+          [failure, error],
+          "catalog operator control and cleanup failed",
+        );
+      throw error;
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -532,9 +569,68 @@ export class CatalogOwner {
   }
 }
 
-export const test = base.extend<{}, { catalogOwner: CatalogOwner }>({
+const requested = nativeProject();
+const catalogTest = base.extend<
+  { _contextFactory: CatalogContextFactory },
+  {
+    catalogBrowser: PackagedBrowser | undefined;
+    catalogOwner: CatalogOwner;
+    _reuseContext: boolean;
+  }
+>({
+  catalogBrowser: [
+    async (
+      {
+        playwright,
+        browserName,
+        headless,
+        channel,
+        connectOptions,
+        _reuseContext,
+        launchOptions,
+      },
+      use,
+      workerInfo,
+    ) => {
+      requireFixture(
+        requested ===
+          ([diagnosticProject, preflightProject].includes(
+            workerInfo.project.name,
+          )
+            ? workerInfo.project.name
+            : undefined),
+        "native inputs and packaged preflight project differ",
+      );
+      if (requested)
+        requireFixture(
+          workerInfo.config.configFile ===
+            fileURLToPath(
+              new URL("../playwright.catalog.config.ts", import.meta.url),
+            ) &&
+            workerInfo.workerIndex === 0 &&
+            workerInfo.parallelIndex === 0,
+          "original packaged catalog config and single-use worker required",
+        );
+      await use(
+        requested
+          ? preparePackagedBrowser(playwright, {
+              browserName,
+              headless,
+              channel,
+              connectOptions,
+              reuseContext: _reuseContext,
+              launchOptions,
+              retries: workerInfo.project.retries,
+              repeatEach: workerInfo.project.repeatEach,
+              workers: workerInfo.config.workers,
+            })
+          : undefined,
+      );
+    },
+    { scope: "worker" },
+  ],
   catalogOwner: [
-    async ({}, use) => {
+    async ({ catalogBrowser }, use) => {
       const operator = process.env.BRAID_CATALOG_BROWSER_OPERATOR;
       const config = process.env.BRAID_CATALOG_BROWSER_OPERATOR_CONFIG;
       const path = process.env.BRAID_CATALOG_BROWSER_MANIFEST;
@@ -543,18 +639,71 @@ export const test = base.extend<{}, { catalogOwner: CatalogOwner }>({
         operator && config && path && origin && isAbsolute(operator),
         "explicit packaged origin/operator/private config/manifest are required",
       );
+      catalogBrowser?.checkProduct(operator, config, path, origin);
       await privateFile(config);
       const owner = new CatalogOwner(operator, config);
+      let failure: unknown;
       try {
         await owner.initialize(path, origin);
         await use(owner);
+      } catch (error) {
+        failure = error;
       } finally {
-        await owner.close();
+        try {
+          await reconcileCatalogOwners(owner, catalogBrowser);
+        } catch (error) {
+          if (failure)
+            throw new AggregateError(
+              [failure, error],
+              "catalog setup and owner reconciliation failed",
+            );
+          throw error;
+        }
       }
+      if (failure) throw failure;
     },
     { scope: "worker", auto: true, timeout: 480_000 },
   ],
 });
+export const test = requested
+  ? catalogTest.extend({
+      // Native mode owns exactly one browser. Depending on the product owner
+      // puts the two independent finalizers in its enclosing worker fixture.
+      browser: [
+        async ({ catalogBrowser, catalogOwner }, use) => {
+          requireFixture(
+            catalogBrowser && catalogOwner.manifest,
+            "missing catalog browser or released product",
+          );
+          await use(await catalogBrowser.open(catalogOwner.manifest.fixtureId));
+        },
+        { scope: "worker", timeout: 60_000 },
+      ],
+      context: async ({ browser, catalogBrowser, _contextFactory }, use) => {
+        requireFixture(catalogBrowser, "missing original catalog browser");
+        await catalogBrowser.withContext(browser, _contextFactory, use);
+      },
+      page: async ({ page, context, catalogBrowser }, use) => {
+        requireFixture(catalogBrowser, "missing original catalog browser");
+        await catalogBrowser.assertPage(context, page);
+        await use(page);
+      },
+    })
+  : catalogTest.extend({
+      browser: [
+        async ({ catalogOwner, browser }, use) => {
+          try {
+            await use(browser);
+          } finally {
+            // The built-in browser owner starts its ordinary close after this
+            // wrapper unwinds. The enclosing catalogOwner fixture joins and
+            // reports this same reconciliation, even if browser close stalls.
+            void catalogOwner.close().catch(() => {});
+          }
+        },
+        { scope: "worker" },
+      ],
+    });
 export { expect };
 
 export const projectPath = (s: ProjectScope) =>

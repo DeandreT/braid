@@ -1,0 +1,2062 @@
+--- a/content/browser/devtools/protocol/braid_producer_api.cc
++++ b/content/browser/devtools/protocol/braid_producer_api.cc
+@@ -93,6 +93,13 @@
+   void Resource(uint64_t id, const std::string& phase) override {
+     State().journal.Resource(token_, id, phase);
+   }
++  void ResponseReader(uint64_t request,
++                      const std::string& body,
++                      const std::string& reader,
++                      const std::string& read,
++                      const std::string& phase) override {
++    State().journal.ResponseReader(token_, request, body, reader, read, phase);
++  }
+   void Refuse(const std::string& reason) override {
+     State().journal.RefuseFrom(token_, reason);
+   }
+--- a/content/browser/devtools/protocol/braid_producer_journal.h
++++ b/content/browser/devtools/protocol/braid_producer_journal.h
+@@ -5,8 +5,10 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <deque>
+ #include <initializer_list>
+ #include <map>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -354,6 +356,8 @@
+         }
+         it->second = true;
+         --origin->pending_clients;
++        if (auto body = origin->bodies.find(id); body != origin->bodies.end())
++          body->second.client_end = transition;
+       }
+       Row(origin->context,
+           {"fetch-client", token, std::to_string(id), transition});
+@@ -375,6 +379,8 @@
+                phase == "cancel" || phase == "error") {
+       it->second = ResourceState::kDone;
+       --origin->pending_resources;
++      if (auto body = origin->bodies.find(id); body != origin->bodies.end())
++        body->second.resource_end = phase;
+     } else {
+       Fail("invalid-resource-transition");
+       return;
+@@ -382,8 +388,52 @@
+     Row(origin->context, {"resource", token, std::to_string(id), phase});
+   }
+
++  // The same resource id may occur on two renderer pipes. Object tokens are
++  // never recycled, including after a read returns or its owner is released.
++  void ResponseReader(const std::string& token,
++                      uint64_t request,
++                      const std::string& body,
++                      const std::string& reader,
++                      const std::string& read,
++                      std::string_view phase) {
++    auto* origin = FindOrigin(token);
++    if (!Active(origin) || !request || count_ >= kRecords ||
++        !ResponseToken(body)) {
++      Fail("invalid-response-reader");
++      return;
++    }
++    auto it = origin->bodies.find(request);
++    if (phase == "body-open") {
++      const auto client = origin->clients.find(request);
++      const auto resource = origin->resources.find(request);
++      if (it != origin->bodies.end() || !reader.empty() || !read.empty() ||
++          client == origin->clients.end() || client->second ||
++          resource == origin->resources.end() ||
++          resource->second != ResourceState::kResponse ||
++          !response_tokens_.insert(body).second) {
++        RefuseFrom(token, "invalid-response-reader");
++        return;
++      }
++      origin->bodies[request].body = body;
++    } else if (it == origin->bodies.end() || it->second.body != body ||
++               !it->second.Advance(reader, read, phase, response_tokens_)) {
++      RefuseFrom(token, "invalid-response-reader");
++      return;
++    }
++    Row(origin->context,
++        {"response-reader", token, std::to_string(request), body,
++         reader.empty() ? "-" : reader, read.empty() ? "-" : read, phase});
++  }
++
+   void Retire(const std::string& token, Id count) {
+     auto* origin = FindOrigin(token);
++    if (Active(origin) &&
++        std::any_of(
++            origin->bodies.begin(), origin->bodies.end(),
++            [](const auto& entry) { return !entry.second.Settled(); })) {
++      RefuseFrom(token, "unsettled-response-reader");
++      return;
++    }
+     if (!Active(origin) || origin->returned.size() != count ||
+         origin->returns != count || origin->pending_resources ||
+         origin->pending_clients || !HandoffsReturned(token)) {
+@@ -393,6 +443,12 @@
+     if (origin->kind == "dedicated" && !origin->script_detached) {
+       RefuseFrom(token, "worker-script-context-lost");
+       return;
++    }
++    for (const auto& entry : origin->bodies) {
++      if (!entry.second.NetworkMatches()) {
++        RefuseFrom(token, "invalid-response-reader");
++        return;
++      }
+     }
+     origin->retired = true;
+     Row(origin->context, {"retire", token, S(count)});
+@@ -544,6 +600,125 @@
+          verified = false;
+   };
+   enum class ResourceState { kSent, kResponse, kDone };
++  struct ResponseBody {
++    std::string body;
++    std::string reader;
++    std::deque<std::string> pending_reads;
++    enum class End { kNone, kDrained, kCanceled, kErrored };
++    End source_end = End::kNone;
++    std::string client_end, resource_end;
++    bool attached = false, handoff_returned = false, loader_disposed = false;
++    bool released = false;
++    bool saw_close = false, saw_error = false, cancel_returned = false;
++    Id chunks = 0, delivered = 0;
++
++    bool Settled() const {
++      return handoff_returned && loader_disposed && released;
++    }
++    bool NetworkMatches() const {
++      switch (source_end) {
++        case End::kDrained:
++          return resource_end == "finish" && client_end == "finished";
++        case End::kCanceled:
++          return resource_end == "cancel" && client_end == "canceled";
++        case End::kErrored:
++          return resource_end == "error" && client_end == "failed";
++        case End::kNone:
++          return false;
++      }
++      return false;
++    }
++
++    bool BodyEvent(std::string_view phase) {
++      if (phase == "body-attach" && !attached) {
++        attached = true;
++        return true;
++      }
++      if (!attached)
++        return false;
++      // Update can synchronously notify the reader before the original
++      // ThreadableLoaderClient's DidStartLoadingResponseBody returns.
++      if (phase == "body-return" && !handoff_returned) {
++        handoff_returned = true;
++        return true;
++      }
++      // FetchManager::Loader can dispose before the reader releases its lock.
++      if (phase == "body-loader-disposed" && !loader_disposed) {
++        loader_disposed = true;
++        return true;
++      }
++      if (source_end != End::kNone)
++        return false;
++      if (phase == "body-chunk" && !saw_close && !saw_error) {
++        ++chunks;
++      } else if (phase == "body-drained" && !saw_error) {
++        source_end = End::kDrained;
++      } else if (phase == "body-canceled" && !saw_error && !reader.empty()) {
++        source_end = End::kCanceled;
++      } else if (phase == "body-errored" && !saw_close) {
++        source_end = End::kErrored;
++      } else {
++        return false;
++      }
++      return true;
++    }
++
++    bool ReadReturned(const std::string& read, std::string_view phase) {
++      if (!attached || pending_reads.empty() || pending_reads.front() != read)
++        return false;
++      if (phase == "read-chunk" && !saw_close && !saw_error &&
++          (source_end == End::kNone || source_end == End::kDrained) &&
++          delivered < chunks) {
++        ++delivered;
++      } else if (phase == "read-close" && !saw_error &&
++                 source_end != End::kErrored) {
++        saw_close = true;
++      } else if (phase == "read-error" && !saw_close &&
++                 (source_end == End::kNone || source_end == End::kErrored)) {
++        saw_error = true;
++      } else {
++        return false;
++      }
++      pending_reads.pop_front();
++      return true;
++    }
++
++    bool Advance(const std::string& owner,
++                 const std::string& read,
++                 std::string_view phase,
++                 std::set<std::string>& tokens) {
++      if (owner.empty() && read.empty())
++        return BodyEvent(phase);
++      if (phase == "reader-open" && reader.empty() && read.empty() &&
++          ResponseToken(owner) && tokens.insert(owner).second) {
++        reader = owner;
++        return true;
++      }
++      if (owner.empty() || owner != reader || released)
++        return false;
++      if (phase == "read-open" && ResponseToken(read) &&
++          tokens.insert(read).second) {
++        pending_reads.push_back(read);
++        return true;
++      }
++      if (!read.empty())
++        return ReadReturned(read, phase);
++      if (phase == "reader-cancel" && source_end == End::kCanceled &&
++          !cancel_returned && pending_reads.empty()) {
++        cancel_returned = true;
++        return true;
++      }
++      if (phase == "reader-release" && pending_reads.empty() && delivered &&
++          delivered == chunks &&
++          ((source_end == End::kDrained && saw_close) ||
++           (source_end == End::kErrored && saw_error) ||
++           (source_end == End::kCanceled && cancel_returned))) {
++        released = true;
++        return true;
++      }
++      return false;
++    }
++  };
+   struct Origin {
+     Id context = 0;
+     std::string kind, parent, script_context;
+@@ -557,6 +732,7 @@
+     Id pending_resources = 0;
+     std::map<uint64_t, bool> clients;
+     Id pending_clients = 0;
++    std::map<uint64_t, ResponseBody> bodies;
+   };
+   struct Handoff {
+     std::string token;
+@@ -586,6 +762,10 @@
+     return value.size() == 32 &&
+            value.find_first_not_of("0123456789ABCDEF") == std::string::npos;
+   }
++  static bool ResponseToken(const std::string& value) {
++    return NativeToken(value) &&
++           value.find_first_not_of('0') != std::string::npos;
++  }
+   Context* FindContext(Id id) {
+     auto it = contexts_.find(id);
+     return it == contexts_.end() ? nullptr : &it->second;
+@@ -674,6 +854,7 @@
+   std::map<std::string, std::string> requests_;
+   std::map<int64_t, Id> navigations_;
+   std::map<std::string, Message> messages_;
++  std::set<std::string> response_tokens_;
+   std::string rows_, failure_;
+   Id count_ = 0, prepared_context_ = 0;
+   bool end_prepared_ = false, terminal_ = false;
+--- a/third_party/blink/public/mojom/frame/braid_receiver.mojom
++++ b/third_party/blink/public/mojom/frame/braid_receiver.mojom
+@@ -34,4 +34,5 @@
+   Received(uint32 handoff, bool report_only);
+   Retire(uint32 produced);
+   Lost();
++  ResponseReader(uint64 request, string body, string reader, string read, string phase);
+ };
+--- a/third_party/blink/renderer/core/fetch/body_stream_buffer.cc
++++ b/third_party/blink/renderer/core/fetch/body_stream_buffer.cc
+@@ -12,6 +12,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/fetch/body.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+ #include "third_party/blink/renderer/core/fetch/bytes_consumer_tee.h"
+ #include "third_party/blink/renderer/core/fetch/bytes_uploader.h"
+ #include "third_party/blink/renderer/core/fetch/readable_stream_bytes_consumer.h"
+@@ -117,10 +118,15 @@
+     BytesConsumer* consumer,
+     AbortSignal* signal,
+     CachedMetadataHandler* cached_metadata_handler,
+-    scoped_refptr<BlobDataHandle> side_data_blob) {
++    scoped_refptr<BlobDataHandle> side_data_blob,
++    BraidResponseBody* braid_response) {
+   auto* buffer = MakeGarbageCollected<BodyStreamBuffer>(
+       PassKey(), script_state, consumer, signal, cached_metadata_handler,
+       std::move(side_data_blob));
++  if (braid_response) {
++    buffer->braid_response_ = braid_response;
++    braid_response->BindBuffer(*buffer, consumer);
++  }
+   buffer->Init();
+   return buffer;
+ }
+@@ -145,6 +151,8 @@
+
+   stream_ = ReadableStream::CreateByteStream(script_state_, this);
+   stream_broken_ = !stream_;
++  if (stream_ && braid_response_)
++    stream_->braid_response_ = braid_response_;
+
+   // ContextDestroyed() can be called inside the ReadableStream constructor when
+   // a worker thread is being terminated. See https://crbug.com/1007162 for
+@@ -179,6 +187,9 @@
+       side_data_blob_(std::move(side_data_blob)),
+       made_from_readable_stream_(true) {
+   DCHECK(stream_);
++  if (stream_->braid_response_)
++    stream_->braid_response_->Refuse("untracked-response-body-transfer",
++                                     script_state);
+ }
+
+ scoped_refptr<BlobDataHandle> BodyStreamBuffer::DrainAsBlobDataHandle(
+@@ -201,6 +212,9 @@
+   scoped_refptr<BlobDataHandle> blob_data_handle =
+       consumer_->DrainAsBlobDataHandle(policy);
+   if (blob_data_handle) {
++    if (braid_response_)
++      braid_response_->Refuse("untracked-response-body-transfer",
++                              script_state_);
+     CloseAndLockAndDisturb(exception_state);
+     return blob_data_handle;
+   }
+@@ -225,6 +239,9 @@
+
+   scoped_refptr<EncodedFormData> form_data = consumer_->DrainAsFormData();
+   if (form_data) {
++    if (braid_response_)
++      braid_response_->Refuse("untracked-response-body-transfer",
++                              script_state_);
+     CloseAndLockAndDisturb(exception_state);
+     return form_data;
+   }
+@@ -237,6 +254,8 @@
+         pending_receiver,
+     BytesUploader::Client* client) {
+   DCHECK(!IsStreamLocked());
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-transfer", script_state);
+   auto* consumer =
+       MakeGarbageCollected<ReadableStreamBytesConsumer>(script_state, stream_);
+   ExecutionContext* execution_context = ExecutionContext::From(script_state);
+@@ -250,6 +269,10 @@
+                                     ExceptionState& exception_state) {
+   DCHECK(!loader_);
+   DCHECK(!keep_alive_);
++  // The scalar loader releases the handle; e.g. BodyTextConsumer posts
++  // ResolveLater even after its DidFetchDataLoadedString callback returns.
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-consumer", script_state_);
+
+   if (!script_state_->ContextIsValid()) {
+     exception_state.ThrowDOMException(
+@@ -288,6 +311,8 @@
+ void BodyStreamBuffer::Tee(BodyStreamBuffer** branch1,
+                            BodyStreamBuffer** branch2,
+                            ExceptionState& exception_state) {
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-tee", script_state_);
+   DCHECK(!IsStreamLocked());
+   DCHECK(!IsStreamDisturbed());
+   *branch1 = nullptr;
+@@ -373,7 +398,7 @@
+   ReadableByteStreamController* byte_controller =
+       To<ReadableByteStreamController>(controller);
+   byte_controller->Close(GetScriptState(), byte_controller);
+-  CancelConsumer();
++  CancelConsumer("body-canceled");
+   return ToResolvedUndefinedPromise(GetScriptState());
+ }
+
+@@ -391,7 +416,7 @@
+     case BytesConsumer::PublicState::kReadableOrWaiting:
+       break;
+     case BytesConsumer::PublicState::kClosed:
+-      Close(ASSERT_NO_EXCEPTION);
++      Close(ASSERT_NO_EXCEPTION, /*source_eof=*/true);
+       return;
+     case BytesConsumer::PublicState::kErrored:
+       GetError();
+@@ -427,13 +452,15 @@
+
+ void BodyStreamBuffer::CloseAndLockAndDisturb(ExceptionState& exception_state) {
+   DCHECK(!stream_broken_);
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-consumer", script_state_);
+
+   cached_metadata_handler_ = nullptr;
+
+   if (IsStreamReadable()) {
+     // Note that the stream cannot be "draining", because it doesn't have
+     // the internal buffer.
+-    Close(exception_state);
++    Close(exception_state, /*source_eof=*/false);
+   }
+   stream_->LockAndDisturb(script_state_);
+ }
+@@ -449,6 +476,7 @@
+ }
+
+ void BodyStreamBuffer::Trace(Visitor* visitor) const {
++  visitor->Trace(braid_response_);
+   visitor->Trace(script_state_);
+   visitor->Trace(stream_);
+   visitor->Trace(stream_uploader_);
+@@ -481,6 +509,8 @@
+   }
+
+   CHECK(!reason.IsEmpty());
++  if (braid_response_ && consumer_)
++    braid_response_->Refuse("untracked-response-body-abort", script_state_);
+   ReadableByteStreamController::Error(script_state_, byte_controller, reason);
+   CancelConsumer();
+ }
+@@ -499,7 +529,7 @@
+   }
+ }
+
+-void BodyStreamBuffer::Close(ExceptionState& exception_state) {
++void BodyStreamBuffer::Close(ExceptionState& exception_state, bool source_eof) {
+   // Close() can be called during construction, in which case `stream_`
+   // will not be set yet.
+   if (stream_) {
+@@ -517,7 +547,7 @@
+       return;
+     }
+   }
+-  CancelConsumer();
++  CancelConsumer(source_eof ? "body-drained" : nullptr);
+ }
+
+ void BodyStreamBuffer::GetError() {
+@@ -530,10 +560,12 @@
+         V8ThrowException::CreateTypeError(script_state_->GetIsolate(),
+                                           "network error"));
+   }
+-  CancelConsumer();
++  CancelConsumer("body-errored");
+ }
+
+ void BodyStreamBuffer::RaiseOOMError() {
++  if (braid_response_)
++    braid_response_->Refuse("response-reader-allocation-failed", script_state_);
+   {
+     ScriptState::Scope scope(script_state_);
+     auto* byte_controller =
+@@ -546,12 +578,15 @@
+   CancelConsumer();
+ }
+
+-void BodyStreamBuffer::CancelConsumer() {
++void BodyStreamBuffer::CancelConsumer(const char* braid_phase) {
+   side_data_blob_.reset();
+   virtual_time_pauser_.UnpauseVirtualTime();
+   if (consumer_) {
+-    consumer_->Cancel();
++    BytesConsumer* original = consumer_.Get();
++    original->Cancel();
+     consumer_ = nullptr;
++    if (braid_response_ && braid_phase)
++      braid_response_->SourceEvent(*this, original, braid_phase);
+   }
+ }
+
+@@ -606,6 +641,9 @@
+                 PassThroughException(script_state_->GetIsolate()));
+           } else {
+             CHECK(array);
++            if (braid_response_)
++              braid_response_->SourceEvent(*this, consumer_.Get(),
++                                           "body-chunk");
+             ReadableByteStreamController::Enqueue(
+                 script_state_, byte_controller, NotShared(array),
+                 PassThroughException(script_state_->GetIsolate()));
+@@ -615,7 +653,7 @@
+           }
+         }
+         if (result == BytesConsumer::Result::kDone) {
+-          Close(exception_state);
++          Close(exception_state, /*source_eof=*/true);
+           return;
+         }
+         // If |stream_needs_more_| is true, it means that pull is called and
+--- a/third_party/blink/renderer/core/fetch/body_stream_buffer.h
++++ b/third_party/blink/renderer/core/fetch/body_stream_buffer.h
+@@ -25,6 +25,7 @@
+
+ namespace blink {
+
++class BraidResponseBody;
+ class EncodedFormData;
+ class ExceptionState;
+ class ReadableStream;
+@@ -48,7 +49,8 @@
+       BytesConsumer* consumer,
+       AbortSignal* signal,
+       CachedMetadataHandler* cached_metadata_handler,
+-      scoped_refptr<BlobDataHandle> side_data_blob = nullptr);
++      scoped_refptr<BlobDataHandle> side_data_blob = nullptr,
++      BraidResponseBody* braid_response = nullptr);
+
+   // Create() should be used instead of calling this constructor directly.
+   BodyStreamBuffer(PassKey,
+@@ -146,15 +148,16 @@
+   BytesConsumer* ReleaseHandle(ExceptionState&);
+   void Abort();
+   void AbortLoader(FetchDataLoader::Client*);
+-  void Close(ExceptionState&);
++  void Close(ExceptionState&, bool source_eof);
+   void GetError();
+   void RaiseOOMError();
+-  void CancelConsumer();
++  void CancelConsumer(const char* braid_phase = nullptr);
+   void ProcessData(ExceptionState&);
+   void EndLoading();
+   void StopLoading();
+
+   Member<ScriptState> script_state_;
++  Member<BraidResponseBody> braid_response_;
+   Member<ReadableStream> stream_;
+   Member<BytesUploader> stream_uploader_;
+   Member<BytesConsumer> consumer_;
+--- /dev/null
++++ b/third_party/blink/renderer/core/fetch/braid_response_body.cc
+@@ -0,0 +1,176 @@
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
++
++#include "base/unguessable_token.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/fetch/body_stream_buffer.h"
++#include "third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/renderer/core/loader/threadable_loader_client.h"
++#include "third_party/blink/renderer/core/streams/read_request.h"
++#include "third_party/blink/renderer/core/streams/readable_stream_generic_reader.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
++#include "third_party/blink/renderer/platform/heap/visitor.h"
++
++namespace blink {
++namespace {
++String NewResponseToken() {
++  return String::FromUtf8(base::UnguessableToken::Create().ToString());
++}
++}  // namespace
++
++BraidResponseBody::BraidResponseBody(
++    const std::shared_ptr<BraidProducerStream>& owner,
++    ScriptState& realm,
++    uint64_t request,
++    ThreadableLoaderClient& client,
++    PlaceHolderBytesConsumer& placeholder)
++    : owner_(owner),
++      realm_(&realm),
++      client_(&client),
++      placeholder_(&placeholder),
++      request_(request),
++      body_token_(NewResponseToken()) {
++  Publish(&realm, g_empty_string, g_empty_string, "body-open");
++}
++
++void BraidResponseBody::BindBuffer(BodyStreamBuffer& buffer,
++                                   BytesConsumer* placeholder) {
++  if (!placeholder || placeholder != placeholder_ || buffer_bound_) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  buffer_bound_ = true;
++  buffer_ = &buffer;
++}
++
++void BraidResponseBody::Offer(ThreadableLoaderClient& client,
++                              BytesConsumer& source) {
++  if (offered_once_ || &client != client_) {
++    Refuse("invalid-response-reader");
++    return;
++  }
++  offered_once_ = true;
++  offered_ = &source;
++}
++
++void BraidResponseBody::Attached(BytesConsumer& placeholder,
++                                 BytesConsumer* installed,
++                                 BytesConsumer::Client* client) {
++  if (attached_ || &placeholder != placeholder_ || !installed ||
++      installed != offered_ || !client || client != buffer_.Get()) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  attached_ = true;
++  Publish(realm_.Get(), g_empty_string, g_empty_string, "body-attach");
++}
++
++void BraidResponseBody::HandoffReturned(ThreadableLoaderClient& client,
++                                        BytesConsumer& source) {
++  if (!attached_ || &source != offered_ || &client != client_ ||
++      !placeholder_ || !placeholder_->HasBraidSource(*this, &source)) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  Publish(realm_.Get(), g_empty_string, g_empty_string, "body-return");
++}
++
++void BraidResponseBody::LoaderDisposed(ThreadableLoaderClient& client) {
++  if (&client != client_) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  Publish(realm_.Get(), g_empty_string, g_empty_string, "body-loader-disposed");
++}
++
++void BraidResponseBody::SourceEvent(BodyStreamBuffer& buffer,
++                                    BytesConsumer* placeholder,
++                                    const char* phase) {
++  if (!attached_ || &buffer != buffer_ || !placeholder ||
++      placeholder != placeholder_ ||
++      !placeholder_->HasBraidSource(*this, offered_.Get())) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  Publish(realm_.Get(), g_empty_string, g_empty_string, phase);
++}
++
++void BraidResponseBody::OpenReader(ScriptState* realm,
++                                   ReadableStreamGenericReader& reader) {
++  if (!reader.IsDefaultReader()) {
++    Refuse("untracked-response-body-reader", realm);
++    return;
++  }
++  if (!reader_token_.IsNull()) {
++    Refuse("invalid-response-reader", realm);
++    return;
++  }
++  reader_ = &reader;
++  reader_token_ = NewResponseToken();
++  Publish(realm, reader_token_, g_empty_string, "reader-open");
++}
++
++String BraidResponseBody::OpenRead(ScriptState* realm,
++                                   ReadableStreamGenericReader& reader) {
++  const String read = NewResponseToken();
++  ReaderEvent(realm, &reader, read, "read-open");
++  return read;
++}
++
++void BraidResponseBody::ReadReturned(ScriptState* realm,
++                                     const ReadableStreamGenericReader* reader,
++                                     const ReadRequest& request,
++                                     const char* phase) {
++  const auto read = request.BraidReadToken(*this);
++  if (read.IsNull()) {
++    Refuse("response-reader-original-lost", realm);
++    return;
++  }
++  ReaderEvent(realm, reader, read, phase);
++}
++
++void BraidResponseBody::ReaderEvent(ScriptState* realm,
++                                    const ReadableStreamGenericReader* reader,
++                                    const String& read,
++                                    const char* phase) {
++  if (!reader || reader != reader_ || reader_token_.IsNull()) {
++    Refuse("response-reader-original-lost", realm);
++    return;
++  }
++  Publish(realm, reader_token_, read, phase);
++}
++
++void BraidResponseBody::Publish(ScriptState* realm,
++                                const String& reader,
++                                const String& read,
++                                const char* phase) {
++  auto owner = owner_.lock();
++  if (!owner || !realm || realm != realm_ || !realm->ContextIsValid() ||
++      realm->GetIsolate()->IsExecutionTerminating()) {
++    Refuse("response-reader-original-lost", realm);
++    return;
++  }
++  owner->ResponseReader(ExecutionContext::From(realm), request_, body_token_,
++                        reader, read, phase);
++}
++
++void BraidResponseBody::Refuse(const char* reason, ScriptState* caller) {
++  if (auto owner = owner_.lock()) {
++    owner->Refuse(reason);
++  } else if (caller && caller->ContextIsValid()) {
++    // A surviving caller cannot adopt the missing original. Its own stream
++    // can still veto the run; it never acknowledges the missing body.
++    BraidProducerStream::RefuseFrom(ExecutionContext::From(caller),
++                                    "response-reader-original-lost");
++  }
++}
++
++void BraidResponseBody::Trace(Visitor* visitor) const {
++  visitor->Trace(realm_);
++  visitor->Trace(client_);
++  visitor->Trace(placeholder_);
++  visitor->Trace(buffer_);
++  visitor->Trace(offered_);
++  visitor->Trace(reader_);
++}
++}  // namespace blink
+--- /dev/null
++++ b/third_party/blink/renderer/core/fetch/braid_response_body.h
+@@ -0,0 +1,78 @@
++// Qualification metadata for one ordinary, unbuffered Fetch response. Only
++// the metadata travels with Blink objects. It owns none of those lifetimes.
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FETCH_BRAID_RESPONSE_BODY_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FETCH_BRAID_RESPONSE_BODY_H_
++
++#include <cstdint>
++#include <memory>
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++#include "third_party/blink/renderer/platform/heap/member.h"
++#include "third_party/blink/renderer/platform/loader/fetch/bytes_consumer.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++class BodyStreamBuffer;
++class BraidProducerStream;
++class PlaceHolderBytesConsumer;
++class ReadRequest;
++class ReadableStreamGenericReader;
++class ScriptState;
++class ThreadableLoaderClient;
++
++class CORE_EXPORT BraidResponseBody final
++    : public GarbageCollected<BraidResponseBody> {
++ public:
++  BraidResponseBody(const std::shared_ptr<BraidProducerStream>&,
++                    ScriptState&,
++                    uint64_t request,
++                    ThreadableLoaderClient&,
++                    PlaceHolderBytesConsumer& placeholder);
++  void BindBuffer(BodyStreamBuffer&, BytesConsumer*);
++  void Offer(ThreadableLoaderClient&, BytesConsumer& source);
++  void Attached(BytesConsumer& placeholder,
++                BytesConsumer* installed,
++                BytesConsumer::Client*);
++  void HandoffReturned(ThreadableLoaderClient&, BytesConsumer& source);
++  void LoaderDisposed(ThreadableLoaderClient&);
++  void SourceEvent(BodyStreamBuffer&,
++                   BytesConsumer* placeholder,
++                   const char* phase);
++  void OpenReader(ScriptState*, ReadableStreamGenericReader&);
++  String OpenRead(ScriptState*, ReadableStreamGenericReader&);
++  void ReadReturned(ScriptState*,
++                    const ReadableStreamGenericReader*,
++                    const ReadRequest&,
++                    const char* phase);
++  void ReaderEvent(ScriptState*,
++                   const ReadableStreamGenericReader*,
++                   const String& read,
++                   const char* phase);
++  void Refuse(const char* reason, ScriptState* caller = nullptr);
++  void Trace(Visitor*) const;
++
++ private:
++  void Publish(ScriptState*,
++               const String& reader,
++               const String& read,
++               const char* phase);
++
++  std::weak_ptr<BraidProducerStream> owner_;
++  WeakMember<ScriptState> realm_;
++  WeakMember<ThreadableLoaderClient> client_;
++  WeakMember<PlaceHolderBytesConsumer> placeholder_;
++  WeakMember<BodyStreamBuffer> buffer_;
++  WeakMember<BytesConsumer> offered_;
++  WeakMember<ReadableStreamGenericReader> reader_;
++  const uint64_t request_;
++  const String body_token_;
++  String reader_token_;
++  bool buffer_bound_ = false;
++  bool offered_once_ = false;
++  bool attached_ = false;
++};
++
++}  // namespace blink
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_FETCH_BRAID_RESPONSE_BODY_H_
+--- a/third_party/blink/renderer/core/fetch/build.gni
++++ b/third_party/blink/renderer/core/fetch/build.gni
+@@ -9,6 +9,8 @@
+   "body.h",
+   "body_stream_buffer.cc",
+   "body_stream_buffer.h",
++  "braid_response_body.cc",
++  "braid_response_body.h",
+   "bytes_consumer_tee.cc",
+   "bytes_consumer_tee.h",
+   "bytes_uploader.cc",
+--- a/third_party/blink/renderer/core/fetch/fetch_manager.cc
++++ b/third_party/blink/renderer/core/fetch/fetch_manager.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/fetch/fetch_manager.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
+ #include <inttypes.h>
+@@ -629,6 +630,7 @@
+   Member<ResponseResolver> response_resolver_;
+   Member<ThreadableLoader> threadable_loader_;
+   Member<PlaceHolderBytesConsumer> place_holder_body_;
++  Member<BraidResponseBody> braid_response_;
+   bool failed_;
+   bool finished_;
+   int response_http_status_code_;
+@@ -673,6 +675,7 @@
+   visitor->Trace(response_resolver_);
+   visitor->Trace(threadable_loader_);
+   visitor->Trace(place_holder_body_);
++  visitor->Trace(braid_response_);
+   visitor->Trace(integrity_verifier_);
+   visitor->Trace(cached_metadata_handler_);
+   FetchLoaderBase::Trace(visitor);
+@@ -717,7 +720,7 @@
+ }
+
+ void FetchManager::Loader::DidReceiveResponse(
+-    uint64_t,
++    uint64_t identifier,
+     const ResourceResponse& response) {
+   received_response_headers_ = true;
+
+@@ -760,9 +763,31 @@
+   }
+
+   place_holder_body_ = MakeGarbageCollected<PlaceHolderBytesConsumer>();
+-  FetchResponseData* response_data = FetchResponseData::CreateWithBuffer(
+-      BodyStreamBuffer::Create(GetScriptState(), place_holder_body_, Signal(),
+-                               cached_metadata_handler_));
++  // Only the direct BytesConsumer -> placeholder path has this witness.
++  // Buffered, verified, opaque, manual redirect and service-worker bodies
++  // retain the original loader's refusal on streamed delivery.
++  if (threadable_loader_ && threadable_loader_->HasBraidProducer() &&
++      identifier && url_list_.size() == 1 &&
++      (response_type == FetchResponseType::kBasic ||
++       response_type == FetchResponseType::kDefault) &&
++      response.CurrentRequestUrl().ProtocolIsInHttpFamily() &&
++      GetExecutionContext() &&
++      GetExecutionContext()->GetSecurityOrigin()->IsSameOriginWith(
++          SecurityOrigin::Create(response.CurrentRequestUrl()).get()) &&
++      response_http_status_code_ == 200 &&
++      GetFetchRequestData()->Method() == http_names::kGET &&
++      !GetFetchRequestData()->Keepalive() && !cached_metadata_handler_ &&
++      !response.WasFetchedViaServiceWorker() &&
++      response.CacheControlContainsNoStore() &&
++      GetFetchRequestData()->Integrity().empty() &&
++      response.GetUnencodedDigests().empty()) {
++    braid_response_ = threadable_loader_->OpenBraidResponse(
++        *this, identifier, *GetScriptState(), *place_holder_body_);
++  }
++  FetchResponseData* response_data =
++      FetchResponseData::CreateWithBuffer(BodyStreamBuffer::Create(
++          GetScriptState(), place_holder_body_, Signal(),
++          cached_metadata_handler_, nullptr, braid_response_));
+   if (!GetExecutionContext() || GetExecutionContext()->IsContextDestroyed() ||
+       response.GetType() == FetchResponseType::kError) {
+     // BodyStreamBuffer::Create() may run scripts and cancel this request.
+@@ -1048,6 +1073,8 @@
+   if (integrity_verifier_)
+     integrity_verifier_->Cancel();
+   SetExecutionContext(nullptr);
++  if (braid_response_)
++    braid_response_.Release()->LoaderDisposed(*this);
+ }
+
+ // https://fetch.spec.whatwg.org/#abort-fetch
+--- a/third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.cc
++++ b/third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+ #include "third_party/blink/renderer/platform/heap/visitor.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+
+@@ -102,11 +103,25 @@
+     Client* client = client_;
+     client_ = nullptr;
+     underlying_->SetClient(client);
++    if (braid_response_)
++      braid_response_->Attached(*this, underlying_.Get(), client);
+     client->OnStateChange();
+   }
+ }
+
++void PlaceHolderBytesConsumer::SetBraidResponse(BraidResponseBody* receipt) {
++  braid_response_ = receipt;
++}
++
++bool PlaceHolderBytesConsumer::HasBraidSource(
++    const BraidResponseBody& receipt,
++    const BytesConsumer* source) const {
++  return braid_response_.Get() == &receipt && source &&
++         underlying_.Get() == source;
++}
++
+ void PlaceHolderBytesConsumer::Trace(Visitor* visitor) const {
++  visitor->Trace(braid_response_);
+   visitor->Trace(underlying_);
+   visitor->Trace(client_);
+   BytesConsumer::Trace(visitor);
+--- a/third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h
++++ b/third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h
+@@ -11,6 +11,8 @@
+ #include "third_party/blink/renderer/platform/loader/fetch/bytes_consumer.h"
+
+ namespace blink {
++
++class BraidResponseBody;
+
+ // A BytesConsumer implementation that acts as a place holder. The actual
+ // BytesConsumer can be provided later by calling "Update()".
+@@ -32,10 +34,13 @@
+
+   // This function can be called at most once.
+   void Update(BytesConsumer* consumer);
++  void SetBraidResponse(BraidResponseBody*);
++  bool HasBraidSource(const BraidResponseBody&, const BytesConsumer*) const;
+
+   void Trace(Visitor* visitor) const override;
+
+  private:
++  Member<BraidResponseBody> braid_response_;
+   Member<BytesConsumer> underlying_;
+   Member<Client> client_;
+   bool is_cancelled_ = false;
+--- a/third_party/blink/renderer/core/frame/csp/braid_producer_stream.cc
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.cc
+@@ -1,5 +1,6 @@
+ #include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+
++#include <string_view>
+ #include <utility>
+
+ #include "base/command_line.h"
+@@ -252,6 +253,35 @@
+   pipe_->Resource(id, String::FromUtf8(phase));
+ }
+
++void BraidProducerStream::ResponseReader(ExecutionContext* context,
++                                         uint64_t request,
++                                         const String& body,
++                                         const String& reader,
++                                         const String& read,
++                                         const char* phase) {
++  if (!CanPublish() || !context || context->IsContextDestroyed() ||
++      !Matches(*context) || From(context).get() != this) {
++    Refuse("response-reader-original-lost");
++    return;
++  }
++  // Context destruction precedes lifecycle observers. Catch a held reader
++  // there, before an observer can cancel the original request. No Blink
++  // object or Mojo endpoint is kept alive by these tokens.
++  const std::string_view transition(phase);
++  if (transition == "body-open") {
++    if (unreleased_bodies_.size() >= 8192 ||
++        !unreleased_bodies_.insert(body.Utf8()).second) {
++      Refuse("invalid-response-reader");
++      return;
++    }
++  } else if (transition == "reader-release" &&
++             !unreleased_bodies_.erase(body.Utf8())) {
++    Refuse("invalid-response-reader");
++    return;
++  }
++  pipe_->ResponseReader(request, body, reader, read, String::FromUtf8(phase));
++}
++
+ void BraidProducerStream::MessageSent(const String& id, const String& target) {
+   if (!CanPublish()) {
+     Lost();
+@@ -318,10 +348,14 @@
+   // Once the context is destroyed no posted CSP task can earn a return.
+   // Record that fact before destruction observers or disposal can close a pipe.
+   if (IsOpen())
+-    CheckDispatchesReturned();
+-}
+-
+-bool BraidProducerStream::CheckDispatchesReturned() {
++    CheckNativeReturns();
++}
++
++bool BraidProducerStream::CheckNativeReturns() {
++  if (!unreleased_bodies_.empty()) {
++    Refuse("unsettled-response-reader");
++    return false;
++  }
+   if (pending_dispatches_.empty())
+     return true;
+   Refuse("unsettled-producer-retirement");
+@@ -335,7 +369,7 @@
+   }
+   // A secure window reuse retires the old document without destroying the
+   // shared ExecutionContext. Apply the same original-sequence check here.
+-  if (!CheckDispatchesReturned())
++  if (!CheckNativeReturns())
+     return;
+   retired_ = true;
+   pipe_->Retire(produced_);
+--- a/third_party/blink/renderer/core/frame/csp/braid_producer_stream.h
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_stream.h
+@@ -56,6 +56,12 @@
+   void Returned(ExecutionContext&, uint32_t sequence, const char* recipient);
+   void Received(uint32_t handoff, bool report_only);
+   void Resource(uint64_t id, const char* phase);
++  void ResponseReader(ExecutionContext*,
++                      uint64_t request,
++                      const String& body,
++                      const String& reader,
++                      const String& read,
++                      const char* phase);
+   void MessageSent(const String& id, const String& target);
+   void MessageReturned(const String& id);
+   void Refuse(const char* reason);
+@@ -68,7 +74,7 @@
+   bool Matches(const ExecutionContext&) const;
+   bool IsOpen() const;
+   bool CanPublish() const { return !context_destroyed_ && IsOpen(); }
+-  bool CheckDispatchesReturned();
++  bool CheckNativeReturns();
+   void SendOpen(const std::string& generation);
+   void EnsureWorkerOpen(WorkerGlobalScope&);
+   void Retire();
+@@ -83,6 +89,7 @@
+   String refusal_;
+   uint32_t produced_ = 0;
+   std::set<uint32_t> pending_dispatches_;
++  std::set<std::string> unreleased_bodies_;
+   bool worker_created_ = false;
+   bool worker_script_context_detached_ = false;
+   bool worker_policy_bound_ = false;
+--- a/third_party/blink/renderer/core/loader/threadable_loader.cc
++++ b/third_party/blink/renderer/core/loader/threadable_loader.cc
+@@ -30,6 +30,8 @@
+  */
+
+ #include "third_party/blink/renderer/core/loader/threadable_loader.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
++#include "third_party/blink/renderer/core/fetch/place_holder_bytes_consumer.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
+ #include "third_party/blink/renderer/core/frame/csp/fixture_async_work.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+@@ -210,6 +212,25 @@
+   auto& r=*fixture_receiver_;r.key=IdentifiersFactory::SubresourceRequestId(identifier);
+   r.pipe->Open(r.original,r.nonce,r.key,blink::BindOnce([](std::shared_ptr<OriginalReceiver> orig,const String& mode){orig->armed=true;orig->mode=mode;OriginalReceiver::MaybeReport(orig);},fixture_receiver_));
+ }
++BraidResponseBody* ThreadableLoader::OpenBraidResponse(
++    ThreadableLoaderClient& client,
++    uint64_t request,
++    ScriptState& realm,
++    PlaceHolderBytesConsumer& placeholder) {
++  if (!braid_owner_)
++    return nullptr;
++  if (!request || request != braid_client_ || braid_response_ ||
++      !GetResource() || GetResource()->InspectorId() != request ||
++      client_.Get() != &client) {
++    braid_owner_->Refuse("response-reader-original-lost");
++    return nullptr;
++  }
++  braid_response_ = MakeGarbageCollected<BraidResponseBody>(
++      braid_owner_, realm, request, client, placeholder);
++  placeholder.SetBraidResponse(braid_response_.Get());
++  return braid_response_.Get();
++}
++
+ void ThreadableLoader::Start(ResourceRequest request) {
+   if (braid_owner_ && request.GetKeepalive())
+     braid_owner_->Refuse("untracked-keepalive-client");
+@@ -453,12 +474,19 @@
+   DCHECK_EQ(resource, GetResource());
+
+   checker_.ResponseBodyReceived();
+-  // The recipient can retain this BytesConsumer after DidFinishLoading. A
+-  // normal loader return does not prove the body reader and its work ended.
+-  if (braid_owner_)
++  ThreadableLoaderClient* client = client_;
++  auto* receipt = braid_response_.Get();
++  if (receipt && resource == GetResource() &&
++      resource->InspectorId() == braid_client_ && resource->Loader() &&
++      resource->Loader()->OwnsBraidResponseConsumer(body)) {
++    receipt->Offer(*client, body);
++  } else if (braid_owner_) {
+     braid_owner_->Refuse("untracked-response-body-consumer");
++  }
+   if(fixture_receiver_)fixture_receiver_->pipe->Body(IdentifiersFactory::SubresourceRequestId(resource->InspectorId()));
+-  client_->DidStartLoadingResponseBody(body);
++  client->DidStartLoadingResponseBody(body);
++  if (receipt)
++    receipt->HandoffReturned(*client, body);
+ }
+
+ void ThreadableLoader::CachedMetadataReceived(
+@@ -537,6 +565,7 @@
+ }
+
+ void ThreadableLoader::Trace(Visitor* visitor) const {
++  visitor->Trace(braid_response_);
+   visitor->Trace(execution_context_);
+   visitor->Trace(client_);
+   visitor->Trace(resource_fetcher_);
+--- a/third_party/blink/renderer/core/loader/threadable_loader.h
++++ b/third_party/blink/renderer/core/loader/threadable_loader.h
+@@ -52,8 +52,11 @@
+ namespace blink {
+
+ class BraidProducerStream;
++class BraidResponseBody;
+ class ExecutionContext;
++class PlaceHolderBytesConsumer;
+ class ResourceRequest;
++class ScriptState;
+ class ThreadableLoaderClient;
+
+ // Useful for doing loader operations from any thread (not threadsafe, just able
+@@ -106,6 +109,11 @@
+   void Start(ResourceRequest);
+   void FixtureAdmitRequest(uint64_t) override;
+   void EnrollFixtureFetch(const ResourceRequest&);
++  bool HasBraidProducer() const { return !!braid_owner_; }
++  BraidResponseBody* OpenBraidResponse(ThreadableLoaderClient&,
++                                       uint64_t,
++                                       ScriptState&,
++                                       PlaceHolderBytesConsumer&);
+
+   // A ThreadableLoader may have a timeout specified. It is possible, in some
+   // cases, for the timeout to be overridden after the request is sent (for
+@@ -166,6 +174,7 @@
+   Member<ThreadableLoaderClient> client_;
+   const std::shared_ptr<BraidProducerStream> braid_owner_;
+   uint64_t braid_client_ = 0;
++  Member<BraidResponseBody> braid_response_;
+   struct OriginalReceiver;
+   std::shared_ptr<OriginalReceiver> fixture_receiver_;
+   Member<ExecutionContext> execution_context_;
+--- a/third_party/blink/renderer/core/streams/read_request.h
++++ b/third_party/blink/renderer/core/streams/read_request.h
+@@ -8,9 +8,11 @@
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/heap/visitor.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "v8/include/v8.h"
+
+ namespace blink {
++class BraidResponseBody;
+ class ExceptionState;
+ class ScriptState;
+
+@@ -24,6 +26,12 @@
+   ReadRequest& operator=(const ReadRequest&) = delete;
+   virtual ~ReadRequest() = default;
+
++  // Only the actual request allocated by defaultReader.read() supplies a
++  // token, and only to its original response body.
++  virtual String BraidReadToken(const BraidResponseBody&) const {
++    return String();
++  }
++
+   virtual void ChunkSteps(ScriptState*,
+                           v8::Local<v8::Value> chunk,
+                           ExceptionState&) const = 0;
+--- a/third_party/blink/renderer/core/streams/readable_byte_stream_controller.cc
++++ b/third_party/blink/renderer/core/streams/readable_byte_stream_controller.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/streams/readable_byte_stream_controller.h"
++
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+
+ #include "base/containers/span.h"
+ #include "base/numerics/checked_math.h"
+@@ -1170,6 +1172,10 @@
+   if (!exception_state.HadException()) {
+     controller->controlled_readable_stream_->DidConsumeBytes(
+         entry->byte_length);
++    auto* stream = controller->controlled_readable_stream_.Get();
++    if (stream->braid_response_)
++      stream->braid_response_->ReadReturned(script_state, stream->reader_.Get(),
++                                            *read_request, "read-chunk");
+   }
+ }
+
+--- a/third_party/blink/renderer/core/streams/readable_stream.cc
++++ b/third_party/blink/renderer/core/streams/readable_stream.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+
+ #include "third_party/blink/renderer/core/streams/readable_stream.h"
++
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+
+ #include "base/containers/span.h"
+ #include "third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h"
+@@ -514,6 +516,8 @@
+   }
+
+   // 3. Return ! ReadableStreamCancel(this, reason).
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-reader", script_state);
+   return Cancel(script_state, this, reason.V8Value());
+ }
+
+@@ -524,8 +528,8 @@
+   // https://streams.spec.whatwg.org/#rs-get-reader
+   // 1. If options["mode"] does not exist, return ?
+   // AcquireReadableStreamDefaultReader(this).
+-  ReadableStreamDefaultReader* reader =
+-      AcquireDefaultReader(script_state, this, exception_state);
++  ReadableStreamDefaultReader* reader = AcquireDefaultReader(
++      script_state, this, exception_state, /*from_get_reader=*/true);
+   if (!reader)
+     return nullptr;
+   return MakeGarbageCollected<V8ReadableStreamReader>(reader);
+@@ -796,7 +800,8 @@
+ ReadableStreamDefaultReader* ReadableStream::AcquireDefaultReader(
+     ScriptState* script_state,
+     ReadableStream* stream,
+-    ExceptionState& exception_state) {
++    ExceptionState& exception_state,
++    bool from_get_reader) {
+   CHECK(stream);
+   CHECK_EQ(stream->wrapper_world_id_, script_state->World().GetWorldId());
+   // https://streams.spec.whatwg.org/#acquire-readable-stream-reader
+@@ -806,6 +811,13 @@
+       script_state, stream, exception_state);
+   if (exception_state.HadException()) {
+     return nullptr;
++  }
++  if (stream->braid_response_) {
++    if (from_get_reader)
++      stream->braid_response_->OpenReader(script_state, *reader);
++    else
++      stream->braid_response_->Refuse("untracked-response-body-reader",
++                                      script_state);
+   }
+
+   // 3. Return reader.
+@@ -851,6 +863,8 @@
+                          ExceptionState& exception_state) {
+   CHECK_EQ(wrapper_world_id_, script_state->World().GetWorldId());
+   auto* engine = MakeGarbageCollected<TeeEngine>();
++  if (braid_response_ && !IsLocked())
++    braid_response_->Refuse("untracked-response-body-tee", script_state);
+   engine->Start(script_state, this, clone_for_branch2, exception_state);
+   if (exception_state.HadException()) {
+     return;
+@@ -868,6 +882,8 @@
+                                    ExceptionState& exception_state) {
+   CHECK_EQ(wrapper_world_id_, script_state->World().GetWorldId());
+   auto* engine = MakeGarbageCollected<ByteStreamTeeEngine>();
++  if (braid_response_ && !IsLocked())
++    braid_response_->Refuse("untracked-response-body-tee", script_state);
+   engine->Start(script_state, this, exception_state);
+   if (exception_state.HadException()) {
+     return;
+@@ -944,6 +960,9 @@
+     return;
+   }
+
++  if (braid_response_)
++    braid_response_->Refuse("untracked-response-body-transfer", script_state);
++
+   // Done by SerializedScriptValue::TransferReadableStream():
+   // 2. Let port1 be a new MessagePort in the current Realm.
+   // 3. Let port2 be a new MessagePort in the current Realm.
+@@ -1011,6 +1030,9 @@
+            script_state->World().GetWorldId());
+
+   auto* engine = MakeGarbageCollected<PipeToEngine>(script_state, pipe_options);
++  if (readable->braid_response_)
++    readable->braid_response_->Refuse("untracked-response-body-transfer",
++                                      script_state);
+   return engine->Start(readable, destination, exception_state);
+ }
+
+@@ -1025,6 +1047,7 @@
+ }
+
+ void ReadableStream::Trace(Visitor* visitor) const {
++  visitor->Trace(braid_response_);
+   visitor->Trace(readable_stream_controller_);
+   visitor->Trace(reader_);
+   visitor->Trace(stored_error_);
+@@ -1171,6 +1194,9 @@
+     for (ReadRequest* request : requests) {
+       //     i. Perform readRequest’s close steps.
+       request->CloseSteps(script_state);
++      if (stream->braid_response_)
++        stream->braid_response_->ReadReturned(script_state, reader, *request,
++                                              "read-close");
+     }
+   }
+ }
+@@ -1281,6 +1307,10 @@
+     // 7. Otherwise, perform readRequest’s chunk steps, given chunk.
+     read_request->ChunkSteps(script_state, chunk, exception_state);
+   }
++  if (stream->braid_response_ && !exception_state.HadException())
++    stream->braid_response_->ReadReturned(script_state, default_reader,
++                                          *read_request,
++                                          done ? "read-close" : "read-chunk");
+ }
+
+ int ReadableStream::GetNumReadIntoRequests(const ReadableStream* stream) {
+--- a/third_party/blink/renderer/core/streams/readable_stream.h
++++ b/third_party/blink/renderer/core/streams/readable_stream.h
+@@ -27,6 +27,7 @@
+
+ namespace blink {
+
++class BraidResponseBody;
+ class ExceptionState;
+ class MessagePort;
+ class PipeOptions;
+@@ -242,9 +243,11 @@
+                                             ExceptionState&);
+
+   // https://streams.spec.whatwg.org/#acquire-readable-stream-reader
+-  static ReadableStreamDefaultReader* AcquireDefaultReader(ScriptState*,
+-                                                           ReadableStream*,
+-                                                           ExceptionState&);
++  static ReadableStreamDefaultReader* AcquireDefaultReader(
++      ScriptState*,
++      ReadableStream*,
++      ExceptionState&,
++      bool from_get_reader = false);
+
+   // https://streams.spec.whatwg.org/#acquire-readable-stream-byob-reader
+   static ReadableStreamBYOBReader* AcquireBYOBReader(ScriptState*,
+@@ -290,6 +293,7 @@
+   void Trace(Visitor*) const override;
+
+  private:
++  friend class BodyStreamBuffer;
+   friend class ByteStreamTeeEngine;
+   friend class PipeToEngine;
+   friend class ReadableByteStreamController;
+@@ -372,6 +376,7 @@
+   AllowPerChunkTransferring allow_per_chunk_transferring_{false};
+   State state_ = kReadable;
+   Member<ReadableStreamController> readable_stream_controller_;
++  Member<BraidResponseBody> braid_response_;
+   Member<ReadableStreamGenericReader> reader_;
+   TraceWrapperV8Reference<v8::Value> stored_error_;
+   std::unique_ptr<ReadableStreamTransferringOptimizer> transferring_optimizer_;
+--- a/third_party/blink/renderer/core/streams/readable_stream_default_reader.cc
++++ b/third_party/blink/renderer/core/streams/readable_stream_default_reader.cc
+@@ -7,6 +7,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_readable_stream_read_result.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+ #include "third_party/blink/renderer/core/streams/read_request.h"
+ #include "third_party/blink/renderer/core/streams/readable_stream.h"
+ #include "third_party/blink/renderer/core/streams/readable_stream_default_controller.h"
+@@ -22,6 +23,16 @@
+   explicit DefaultReaderReadRequest(
+       ScriptPromiseResolver<ReadableStreamReadResult>* resolver)
+       : resolver_(resolver) {}
++
++  void EnrollBraidRead(BraidResponseBody& body,
++                       ScriptState* realm,
++                       ReadableStreamDefaultReader& reader) {
++    braid_body_ = &body;
++    braid_read_ = body.OpenRead(realm, reader);
++  }
++  String BraidReadToken(const BraidResponseBody& body) const override {
++    return braid_body_ == &body ? braid_read_ : String();
++  }
+
+   void ChunkSteps(ScriptState* script_state,
+                   v8::Local<v8::Value> chunk,
+@@ -30,6 +41,7 @@
+     read_result->setValue(ScriptValue(script_state->GetIsolate(), chunk));
+     read_result->setDone(false);
+     resolver_->Resolve(read_result);
++    CheckBraidResolution(script_state, v8::Promise::kFulfilled);
+   }
+
+   void CloseSteps(ScriptState* script_state) const override {
+@@ -38,18 +50,37 @@
+         script_state->GetIsolate(), v8::Undefined(script_state->GetIsolate())));
+     read_result->setDone(true);
+     resolver_->ResolveOverridingToCurrentContext(read_result);
+-  }
+-
+-  void ErrorSteps(ScriptState*, v8::Local<v8::Value> e) const override {
++    CheckBraidResolution(script_state, v8::Promise::kFulfilled);
++  }
++
++  void ErrorSteps(ScriptState* script_state,
++                  v8::Local<v8::Value> e) const override {
+     resolver_->Reject(e);
++    CheckBraidResolution(script_state, v8::Promise::kRejected);
+   }
+
+   void Trace(Visitor* visitor) const override {
++    visitor->Trace(braid_body_);
+     visitor->Trace(resolver_);
+     ReadRequest::Trace(visitor);
+   }
+
+  private:
++  // Resolve may post a native task or queue thenable assimilation. Such a
++  // return cannot acknowledge this read. Never run a checkpoint to settle it.
++  void CheckBraidResolution(ScriptState* caller,
++                            v8::Promise::PromiseState expected) const {
++    if (!braid_body_)
++      return;
++    if (resolver_->GetScriptState() != caller || !caller->ContextIsValid()) {
++      braid_body_->Refuse("response-reader-original-lost", caller);
++    } else if (resolver_->V8Promise()->State() != expected) {
++      braid_body_->Refuse("promise-job-ownership-unavailable", caller);
++    }
++  }
++
++  Member<BraidResponseBody> braid_body_;
++  String braid_read_;
+   Member<ScriptPromiseResolver<ReadableStreamReadResult>> resolver_;
+ };
+
+@@ -62,6 +93,9 @@
+   if (exception_state.HadException()) {
+     return nullptr;
+   }
++  if (stream->braid_response_)
++    stream->braid_response_->Refuse("untracked-response-body-reader",
++                                    script_state);
+   return reader;
+ }
+
+@@ -112,6 +146,8 @@
+   //    error steps, given e
+   //      1. Reject promise with e.
+   auto* read_request = MakeGarbageCollected<DefaultReaderReadRequest>(resolver);
++  if (auto* body = owner_readable_stream_->braid_response_.Get())
++    read_request->EnrollBraidRead(*body, script_state, *this);
+
+   // 4. Perform ! ReadableStreamReaderRead(this).
+   Read(script_state, this, read_request, exception_state);
+@@ -135,11 +171,16 @@
+
+   // 3. Set stream.[[disturbed]] to true.
+   stream->is_disturbed_ = true;
++  auto* body = stream->braid_response_.Get();
++  if (body && read_request->BraidReadToken(*body).IsNull())
++    body->Refuse("untracked-response-body-reader", script_state);
+
+   switch (stream->state_) {
+     // 4. If stream.[[state]] is "closed", perform readRequest's close steps.
+     case ReadableStream::kClosed:
+       read_request->CloseSteps(script_state);
++      if (body)
++        body->ReadReturned(script_state, reader, *read_request, "read-close");
+       break;
+
+     // 5. Otherwise, if stream.[[state]] is "errored", perform readRequest's
+@@ -147,6 +188,8 @@
+     //    given stream.[[storedError]].
+     case ReadableStream::kErrored:
+       read_request->ErrorSteps(script_state, stream->GetStoredError(isolate));
++      if (body)
++        body->ReadReturned(script_state, reader, *read_request, "read-error");
+       break;
+
+     case ReadableStream::kReadable:
+@@ -170,10 +213,14 @@
+   // 2. Set reader.[[readRequests]] to a new empty list.
+   HeapDeque<Member<ReadRequest>> read_requests;
+   read_requests.Swap(reader->read_requests_);
++  auto* stream = reader->owner_readable_stream_.Get();
+   // 3. For each readRequest of readRequests,
+   for (ReadRequest* read_request : read_requests) {
+     //   a. Perform readRequest’s error steps, given e.
+     read_request->ErrorSteps(script_state, e);
++    if (stream && stream->braid_response_)
++      stream->braid_response_->ReadReturned(script_state, reader, *read_request,
++                                            "read-error");
+   }
+ }
+
+@@ -181,6 +228,9 @@
+                                           ReadableStreamDefaultReader* reader) {
+   // https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaultreaderrelease
+   // 1. Perform ! ReadableStreamReaderGenericRelease(reader).
++  auto* stream = reader->owner_readable_stream_.Get();
++  if (stream->braid_response_ && !reader->read_requests_.empty())
++    stream->braid_response_->Refuse("unsettled-response-reader", script_state);
+   ReadableStreamGenericReader::GenericRelease(script_state, reader);
+
+   // 2. Let e be a new TypeError exception.
+@@ -200,7 +250,11 @@
+   }
+
+   // 2. Perform ! ReadableStreamDefaultReaderRelease(this).
++  auto* stream = owner_readable_stream_.Get();
+   Release(script_state, this);
++  if (stream->braid_response_)
++    stream->braid_response_->ReaderEvent(script_state, this, g_empty_string,
++                                         "reader-release");
+ }
+
+ void ReadableStreamDefaultReader::SetUpDefaultReader(
+--- a/third_party/blink/renderer/core/streams/readable_stream_generic_reader.cc
++++ b/third_party/blink/renderer/core/streams/readable_stream_generic_reader.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/core/streams/readable_stream_generic_reader.h"
+
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/core/fetch/braid_response_body.h"
+ #include "third_party/blink/renderer/core/streams/readable_stream.h"
+ #include "third_party/blink/renderer/core/streams/readable_stream_default_controller.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+@@ -112,7 +113,11 @@
+   DCHECK(stream);
+
+   // 3. Return ! ReadableStreamCancel(stream, reason).
+-  return ReadableStream::Cancel(script_state, stream, reason);
++  auto promise = ReadableStream::Cancel(script_state, stream, reason);
++  if (stream->braid_response_)
++    stream->braid_response_->ReaderEvent(script_state, reader, g_empty_string,
++                                         "reader-cancel");
++  return promise;
+ }
+
+ void ReadableStreamGenericReader::GenericInitialize(
+@@ -128,6 +133,9 @@
+
+   // 2. Set stream.[[reader]] to reader.
+   stream->reader_ = reader;
++  if (stream->braid_response_ && reader->IsBYOBReader())
++    stream->braid_response_->Refuse("untracked-response-body-reader",
++                                    script_state);
+   reader->closed_resolver_ =
+       MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state);
+
+--- a/third_party/blink/renderer/core/testing/dummy_page_holder.cc
++++ b/third_party/blink/renderer/core/testing/dummy_page_holder.cc
+@@ -90,7 +90,8 @@
+     const gfx::Size& initial_view_size,
+     ChromeClient* chrome_client,
+     LocalFrameClient* local_frame_client,
+-    base::OnceCallback<void(Settings&)> setting_overrider)
++    base::OnceCallback<void(Settings&)> setting_overrider,
++    mojo::PendingRemote<mojom::blink::BrowserInterfaceBroker> broker)
+     : enable_mock_scrollbars_(true),
+       agent_group_scheduler_(Thread::MainThread()
+                                  ->Scheduler()
+@@ -124,8 +125,7 @@
+       /* Frame* previous_sibling */ nullptr,
+       FrameInsertType::kInsertInConstructor, LocalFrameToken(),
+       /* WindowAgentFactory* */ nullptr,
+-      /* InterfaceRegistry* */ nullptr,
+-      /* BrowserInterfaceBroker */ mojo::NullRemote());
++      /* InterfaceRegistry* */ nullptr, std::move(broker));
+   frame_->SetView(
+       MakeGarbageCollected<LocalFrameView>(*frame_, initial_view_size));
+   frame_->View()->GetPage()->GetVisualViewport().SetSize(initial_view_size);
+--- a/third_party/blink/renderer/core/testing/dummy_page_holder.h
++++ b/third_party/blink/renderer/core/testing/dummy_page_holder.h
+@@ -33,6 +33,8 @@
+
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink-forward.h"
+ #include "third_party/blink/renderer/core/frame/local_frame_client.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/core/testing/scoped_mock_overlay_scrollbars.h"
+@@ -77,11 +79,13 @@
+       base::OnceCallback<void(Settings&)> setting_overrider =
+           base::NullCallback());
+
+-  explicit DummyPageHolder(const gfx::Size& initial_view_size = gfx::Size(),
+-                           ChromeClient* = nullptr,
+-                           LocalFrameClient* = nullptr,
+-                           base::OnceCallback<void(Settings&)>
+-                               setting_overrider = base::NullCallback());
++  explicit DummyPageHolder(
++      const gfx::Size& initial_view_size = gfx::Size(),
++      ChromeClient* = nullptr,
++      LocalFrameClient* = nullptr,
++      base::OnceCallback<void(Settings&)> setting_overrider =
++          base::NullCallback(),
++      mojo::PendingRemote<mojom::blink::BrowserInterfaceBroker> broker = {});
+   DummyPageHolder(const DummyPageHolder&) = delete;
+   DummyPageHolder& operator=(const DummyPageHolder&) = delete;
+   ~DummyPageHolder();
+--- a/third_party/blink/renderer/core/workers/worker_thread_test.cc
++++ b/third_party/blink/renderer/core/workers/worker_thread_test.cc
+@@ -4,28 +4,48 @@
+
+ #include "third_party/blink/renderer/core/workers/worker_thread.h"
+
++#include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <limits>
+ #include <memory>
+ #include <string>
+ #include <utility>
++#include <vector>
+
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/run_loop.h"
+ #include "base/synchronization/lock.h"
+ #include "base/synchronization/waitable_event.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/test/scoped_command_line.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/system/data_pipe.h"
++#include "net/base/net_errors.h"
++#include "services/network/public/cpp/resource_request.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink.h"
+ #include "third_party/blink/public/mojom/v8_cache_options.mojom-blink.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/public/platform/resource_load_info_notifier_wrapper.h"
++#include "third_party/blink/public/platform/web_url_error.h"
++#include "third_party/blink/public/platform/web_url_response.h"
++#include "third_party/blink/public/web/web_navigation_params.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
++#include "third_party/blink/renderer/core/loader/empty_clients.h"
++#include "third_party/blink/renderer/core/loader/frame_loader.h"
++#include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
+ #include "third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.h"
+ #include "third_party/blink/renderer/core/events/security_policy_violation_event.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
+ #include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
+ #include "third_party/blink/renderer/core/inspector/worker_devtools_params.h"
+@@ -37,6 +57,8 @@
+ #include "third_party/blink/renderer/core/workers/worker_thread_test_helper.h"
+ #include "third_party/blink/renderer/platform/bindings/script_state.h"
+ #include "third_party/blink/renderer/platform/heap/self_keep_alive.h"
++#include "third_party/blink/renderer/platform/loader/fetch/url_loader/url_loader.h"
++#include "third_party/blink/renderer/platform/loader/fetch/url_loader/url_loader_client.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/task_attribution_tracker.h"
+ #include "third_party/blink/renderer/platform/scheduler/test/fake_task_runner.h"
+@@ -173,6 +195,11 @@
+   MOCK_METHOD(void, Lost, (), (override));
+   MOCK_METHOD(void, ChildRequested, (const String&), (override));
+   MOCK_METHOD(void, Resource, (uint64_t, const String&), (override));
++  MOCK_METHOD(
++      void,
++      ResponseReader,
++      (uint64_t, const String&, const String&, const String&, const String&),
++      (override));
+   MOCK_METHOD(void, MessageSent, (const String&, const String&), (override));
+   MOCK_METHOD(void, MessageReturned, (const String&), (override));
+   MOCK_METHOD(void, Refuse, (const String&), (override));
+@@ -181,6 +208,337 @@
+  private:
+   mojo::Receiver<mojom::blink::BraidProducerStream> stream_{this};
+ };
++
++// Drive the committed frame's normal fetch and reader bindings. Only the
++// network endpoint and the browser-side observer are test doubles. A held
++// data pipe lets us inspect a pending read before any terminal is delivered.
++class HeldResponseLoader final : public URLLoader {
++ public:
++  void LoadAsynchronously(std::unique_ptr<network::ResourceRequest> request,
++                          scoped_refptr<const SecurityOrigin>,
++                          bool,
++                          std::unique_ptr<ResourceLoadInfoNotifierWrapper>,
++                          CodeCacheHost*,
++                          URLLoaderClient* client) override {
++    EXPECT_EQ(request->method, "GET");
++    EXPECT_EQ(request->url.spec(), "https://example.test/original");
++    client_ = client;
++  }
++  void Freeze(LoaderFreezeMode) override {}
++  void DidChangePriority(WebURLRequest::Priority, int) override {}
++  scoped_refptr<base::SingleThreadTaskRunner> GetTaskRunnerForBodyLoader()
++      override {
++    return base::SingleThreadTaskRunner::GetCurrentDefault();
++  }
++  base::WeakPtr<HeldResponseLoader> Weak() {
++    return weak_factory_.GetWeakPtr();
++  }
++  URLLoaderClient* Client() const { return client_; }
++
++ private:
++  raw_ptr<URLLoaderClient> client_ = nullptr;
++  base::WeakPtrFactory<HeldResponseLoader> weak_factory_{this};
++};
++
++class HeldResponseFrameClient final : public EmptyLocalFrameClient {
++ public:
++  std::unique_ptr<URLLoader> CreateURLLoaderForTesting() override {
++    auto loader = std::make_unique<HeldResponseLoader>();
++    original = loader->Weak();
++    return loader;
++  }
++  base::WeakPtr<HeldResponseLoader> original;
++};
++
++class BraidResponseReaderTest : public testing::Test {
++ protected:
++  enum class Case {
++    kDrain,
++    kCancel,
++    kError,
++    kAbandon,
++    kCacheable,
++    kReleasePending,
++    kHandoff,
++    kThenable
++  };
++  struct Receipt {
++    uint64_t request;
++    String body, reader, read, phase;
++  };
++
++  static bool Evaluate(V8TestingScope& scope, const char* source) {
++    auto text =
++        v8::String::NewFromUtf8(scope.GetIsolate(), source).ToLocalChecked();
++    v8::Local<v8::Script> script;
++    v8::Local<v8::Value> value;
++    return v8::Script::Compile(scope.GetContext(), text).ToLocal(&script) &&
++           script->Run(scope.GetContext()).ToLocal(&value) && value->IsTrue();
++  }
++  static void Pump(V8TestingScope& scope) {
++    scope.PerformMicrotaskCheckpoint();
++    base::RunLoop().RunUntilIdle();
++    scope.PerformMicrotaskCheckpoint();
++    base::RunLoop().RunUntilIdle();
++  }
++
++  void Run(Case test_case,
++           const char* refusal = nullptr,
++           const char* handoff = nullptr) {
++    base::test::ScopedCommandLine switches;
++    switches.GetProcessCommandLine()->AppendSwitch(
++        "braid-csp-producer-journal");
++    testing::NiceMock<BraidTestHost> initial_document;
++    testing::NiceMock<BraidTestHost> host;
++    std::vector<Receipt> receipts;
++    std::vector<std::pair<uint64_t, String>> resources;
++    EXPECT_CALL(host, Lost()).Times(0);
++    if (refusal) {
++      EXPECT_CALL(host, Refuse(String(refusal)));
++      EXPECT_CALL(host, Retire(_)).Times(0);
++    } else {
++      EXPECT_CALL(host, Refuse(_)).Times(0);
++      EXPECT_CALL(host, Retire(0));
++    }
++    EXPECT_CALL(host, Resource(_, _))
++        .WillRepeatedly([&](uint64_t id, const String& phase) {
++          resources.emplace_back(id, phase);
++        });
++    EXPECT_CALL(host, ResponseReader(_, _, _, _, _))
++        .WillRepeatedly([&](uint64_t id, const String& body,
++                            const String& reader, const String& read,
++                            const String& phase) {
++          receipts.push_back({id, body, reader, read, phase});
++        });
++
++    // Deliver the destruction/retirement callbacks while the original
++    // receiver and the collections its actions write are still alive.
++    base::ScopedClosureRunner teardown(
++        base::BindOnce([] { base::RunLoop().RunUntilIdle(); }));
++    auto* frame_client = MakeGarbageCollected<HeldResponseFrameClient>();
++    auto holder = std::make_unique<DummyPageHolder>(
++        gfx::Size(), nullptr, frame_client, base::NullCallback(),
++        initial_document.broker.BindNewPipeAndPassRemote());
++    ASSERT_TRUE(
++        holder->GetFrame().GetBrowserInterfaceBroker().SetBinderForTesting(
++            mojom::blink::BraidProducerStream::Name_,
++            base::BindRepeating(&BraidTestHost::BindStream,
++                                base::Unretained(&host))));
++    auto navigation = WebNavigationParams::CreateWithEmptyHTMLForTesting(
++        KURL("https://example.test/"));
++    EXPECT_CALL(host,
++                Open(String::FromUtf8(navigation->document_token.ToString())));
++    holder->GetFrame().Loader().CommitNavigation(std::move(navigation),
++                                                 nullptr);
++    V8TestingScope scope(std::move(holder));
++    ASSERT_TRUE(Evaluate(scope, R"JS(
++      let result, reader, first, terminal, closed, canceled;
++      fetch('/original').then(r => { result = r; });
++      true
++    )JS"));
++    Pump(scope);
++    ASSERT_TRUE(frame_client->original);
++    auto* client = frame_client->original->Client();
++    ASSERT_TRUE(client);
++    const KURL url("https://example.test/original");
++    WebURLResponse response(url);
++    response.SetHttpStatusCode(200);
++    response.SetMimeType("text/plain");
++    if (test_case != Case::kCacheable)
++      response.SetHttpHeaderField("Cache-Control", "no-store");
++    mojo::ScopedDataPipeProducerHandle writer;
++    mojo::ScopedDataPipeConsumerHandle body;
++    ASSERT_EQ(MOJO_RESULT_OK, mojo::CreateDataPipe(nullptr, writer, body));
++    client->DidReceiveResponse(response, std::move(body), std::nullopt);
++    Pump(scope);
++    ASSERT_TRUE(Evaluate(scope, "result instanceof Response"));
++    if (test_case == Case::kCacheable) {
++      EXPECT_TRUE(Evaluate(scope, "result.text() instanceof Promise"));
++      Pump(scope);
++      EXPECT_TRUE(receipts.empty());
++      return;
++    }
++    ASSERT_EQ(receipts.size(), 3u);
++    EXPECT_EQ(receipts[0].phase, "body-open");
++    EXPECT_EQ(receipts[1].phase, "body-attach");
++    EXPECT_EQ(receipts[2].phase, "body-return");
++    if (handoff) {
++      EXPECT_TRUE(Evaluate(scope, handoff));
++      Pump(scope);
++      EXPECT_EQ(receipts.size(), 3u);
++      return;
++    }
++
++    ASSERT_TRUE(Evaluate(scope, R"JS(
++      reader = result.body.getReader();
++      reader.closed.then(() => { closed = true; },
++                         e => { closed = e instanceof TypeError ? 'error' : 'other'; });
++      reader.read().then(r => { first = !r.done && r.value[0] === 65; });
++      true
++    )JS"));
++    Pump(scope);
++    ASSERT_EQ(receipts.size(), 5u);
++    EXPECT_EQ(receipts[3].phase, "reader-open");
++    EXPECT_EQ(receipts[4].phase, "read-open");
++    if (test_case == Case::kThenable) {
++      ASSERT_TRUE(Evaluate(scope, R"JS(
++        Object.defineProperty(Object.prototype, 'then', {
++          configurable: true,
++          get() { return this.done === false && this.value instanceof Uint8Array
++                           ? function () {} : undefined; }
++        });
++        true
++      )JS"));
++    }
++    constexpr std::array<uint8_t, 1> data = {65};
++    ASSERT_EQ(MOJO_RESULT_OK, writer->WriteAllData(data));
++    Pump(scope);
++    if (test_case == Case::kThenable) {
++      EXPECT_TRUE(
++          Evaluate(scope, "delete Object.prototype.then; first === undefined"));
++      ASSERT_EQ(receipts.size(), 6u);
++      EXPECT_EQ(receipts.back().phase, "body-chunk");
++      return;
++    }
++    ASSERT_TRUE(Evaluate(scope, "first === true"));
++    ASSERT_EQ(receipts.size(), 7u);
++    EXPECT_EQ(receipts[5].phase, "body-chunk");
++    EXPECT_EQ(receipts[6].phase, "read-chunk");
++    ASSERT_TRUE(Evaluate(scope, R"JS(
++      reader.read().then(r => { terminal = r.done; },
++                         e => { terminal = e instanceof TypeError ? 'error' : 'other'; });
++      true
++    )JS"));
++    Pump(scope);
++    ASSERT_TRUE(Evaluate(scope, "terminal === undefined"));
++    ASSERT_EQ(receipts.size(), 8u);
++    EXPECT_EQ(receipts[7].phase, "read-open");
++    ASSERT_TRUE(frame_client->original);
++    if (test_case == Case::kAbandon)
++      return;  // Destroy the frame while this exact read is still pending.
++    if (test_case == Case::kReleasePending) {
++      EXPECT_TRUE(Evaluate(scope, "reader.releaseLock(); true"));
++      Pump(scope);
++      EXPECT_TRUE(Evaluate(scope, "terminal === 'error'"));
++      EXPECT_EQ(receipts.size(), 8u);
++      return;
++    }
++    const char* source_end = "body-drained";
++    const char* resource_end = "finish";
++    const char* client_end = "client-finished";
++    if (test_case == Case::kCancel) {
++      source_end = "body-canceled";
++      resource_end = "cancel";
++      client_end = "client-canceled";
++      ASSERT_TRUE(Evaluate(
++          scope, "reader.cancel().then(() => { canceled = true; }); true"));
++    } else if (test_case == Case::kError) {
++      source_end = "body-errored";
++      resource_end = "error";
++      client_end = "client-failed";
++      client->DidFail(WebURLError(net::ERR_CONNECTION_RESET, url),
++                      base::TimeTicks::Now(), 1, 1, 1);
++    } else {
++      writer.reset();
++      client->DidFinishLoading(base::TimeTicks::Now(), 1, 1, 1);
++    }
++    Pump(scope);
++    EXPECT_TRUE(Evaluate(scope, "closed === terminal"));
++    if (test_case == Case::kCancel)
++      EXPECT_TRUE(Evaluate(scope, "canceled === true"));
++    ASSERT_TRUE(Evaluate(scope, test_case == Case::kError
++                                    ? "terminal === 'error'"
++                                    : "terminal === true"));
++    ASSERT_TRUE(Evaluate(scope, "reader.releaseLock(); !result.body.locked"));
++    Pump(scope);
++
++    const String& body_token = receipts[0].body;
++    const String& reader_token = receipts[3].reader;
++    const String& first_read = receipts[4].read;
++    const String& last_read = receipts[7].read;
++    EXPECT_EQ(body_token.length(), 32u);
++    EXPECT_EQ(reader_token.length(), 32u);
++    EXPECT_EQ(first_read.length(), 32u);
++    EXPECT_EQ(last_read.length(), 32u);
++    EXPECT_NE(first_read, last_read);
++    const uint64_t request = receipts[0].request;
++    EXPECT_NE(request, 0u);
++    for (const auto& row : receipts) {
++      EXPECT_EQ(row.request, request);
++      EXPECT_EQ(row.body, body_token);
++      EXPECT_EQ(row.reader,
++                row.phase.starts_with("body-") ? g_empty_string : reader_token);
++      if (!row.phase.starts_with("read-"))
++        EXPECT_TRUE(row.read.empty());
++    }
++    EXPECT_EQ(receipts[6].read, first_read);
++    // EOF/error notification and loader disposal may nest with the callback.
++    // Check each original independently without imposing ancillary ordering.
++    auto exactly_once = [&](const char* phase, const String& read) {
++      EXPECT_EQ(std::count_if(receipts.begin(), receipts.end(),
++                              [&](const Receipt& row) {
++                                return row.phase == phase && row.read == read;
++                              }),
++                1)
++          << phase;
++    };
++    exactly_once(test_case == Case::kError ? "read-error" : "read-close",
++                 last_read);
++    exactly_once(source_end, g_empty_string);
++    exactly_once("body-loader-disposed", g_empty_string);
++    exactly_once("reader-release", g_empty_string);
++    if (test_case == Case::kCancel)
++      exactly_once("reader-cancel", g_empty_string);
++    EXPECT_EQ(receipts.size(), test_case == Case::kCancel ? 13u : 12u);
++    auto has_resource = [&](const char* phase) {
++      return std::count(resources.begin(), resources.end(),
++                        std::make_pair(request, String(phase))) == 1;
++    };
++    EXPECT_TRUE(has_resource("client-open") && has_resource("send") &&
++                has_resource("response"));
++    EXPECT_TRUE(has_resource(resource_end));
++    EXPECT_TRUE(has_resource(client_end));
++  }
++
++ private:
++  test::TaskEnvironment task_environment_;
++};
++
++TEST_F(BraidResponseReaderTest, DrainsOriginal) {
++  Run(Case::kDrain);
++}
++TEST_F(BraidResponseReaderTest, CancelsPendingRead) {
++  Run(Case::kCancel);
++}
++TEST_F(BraidResponseReaderTest, ErrorsPendingRead) {
++  Run(Case::kError);
++}
++TEST_F(BraidResponseReaderTest, RefusesPendingRelease) {
++  Run(Case::kReleasePending, "unsettled-response-reader");
++}
++TEST_F(BraidResponseReaderTest, RefusesAbandonedReader) {
++  Run(Case::kAbandon, "unsettled-response-reader");
++}
++TEST_F(BraidResponseReaderTest, RefusesCacheableText) {
++  Run(Case::kCacheable, "untracked-response-body-consumer");
++}
++TEST_F(BraidResponseReaderTest, RefusesClone) {
++  Run(Case::kHandoff, "untracked-response-body-tee",
++      "result.clone() instanceof Response");
++}
++TEST_F(BraidResponseReaderTest, RefusesStreamTransfer) {
++  Run(Case::kHandoff, "untracked-response-body-transfer",
++      "structuredClone(result.body, {transfer: [result.body]}) instanceof "
++      "ReadableStream");
++}
++TEST_F(BraidResponseReaderTest, RefusesByob) {
++  Run(Case::kHandoff, "untracked-response-body-reader",
++      "result.body.getReader({mode: 'byob'}) instanceof "
++      "ReadableStreamBYOBReader");
++}
++TEST_F(BraidResponseReaderTest, RefusesThenableReadResult) {
++  Run(Case::kThenable, "promise-job-ownership-unavailable");
++}
+
+ TEST(BraidProducerStreamTest, UnboundWorkletSendsOnlyAProcessRefusal) {
+   test::TaskEnvironment task_environment;
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_loader.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_loader.cc
+@@ -778,6 +778,12 @@
+   data_pipe_completion_notifier_ = completion_notifier;
+ }
+
++bool ResourceLoader::OwnsBraidResponseConsumer(
++    const BytesConsumer& consumer) const {
++  return response_body_loader_ &&
++         response_body_loader_->OwnsBraidResponseConsumer(consumer);
++}
++
+ void ResourceLoader::DidReceiveDataForTesting(base::span<const char> data) {
+   DidReceiveDataImpl(data);
+ }
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_loader.h
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_loader.h
+@@ -118,6 +118,7 @@
+   bool ShouldBeKeptAliveWhenDetached() const;
+
+   void AbortResponseBodyLoading();
++  bool OwnsBraidResponseConsumer(const BytesConsumer&) const;
+
+   // URLLoaderClient
+   //
+--- a/third_party/blink/renderer/platform/loader/fetch/response_body_loader.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/response_body_loader.cc
+@@ -399,6 +399,11 @@
+   bytes_consumer_ = nullptr;
+   *client = this;
+   return data_pipe;
++}
++
++bool ResponseBodyLoader::OwnsBraidResponseConsumer(
++    const BytesConsumer& consumer) const {
++  return delegating_bytes_consumer_.Get() == &consumer;
+ }
+
+ BytesConsumer& ResponseBodyLoader::DrainAsBytesConsumer() {
+--- a/third_party/blink/renderer/platform/loader/fetch/response_body_loader.h
++++ b/third_party/blink/renderer/platform/loader/fetch/response_body_loader.h
+@@ -104,6 +104,7 @@
+   void Resume();
+
+   bool IsAborted() const { return aborted_; }
++  bool OwnsBraidResponseConsumer(const BytesConsumer&) const;
+   bool IsSuspended() const {
+     return suspended_state_ != LoaderFreezeMode::kNone;
+   }

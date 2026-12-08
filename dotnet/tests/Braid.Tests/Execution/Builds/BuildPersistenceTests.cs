@@ -407,7 +407,8 @@ public sealed class BuildPersistenceTests(PostgresFixture fixture)
         internal ActorContext Actor => Runs.Actor;
 
         internal static async Task<Context> CreateAsync(PostgresFixture fixture, bool pass = true, bool nullContent = false, int? migrations = null, bool documents = false, bool interchanges = false,
-            CsvDocumentDialect? csvDialect = null, bool shipment = false, byte[]? nativeBytes = null, BuildBackendIdentity? actualBackend = null, byte[]? xmlExpected = null, bool contrl = false, ByteCase? bytesCase = null, ReleasedDocumentSample? document = null)
+            CsvDocumentDialect? csvDialect = null, bool shipment = false, byte[]? nativeBytes = null, BuildBackendIdentity? actualBackend = null, byte[]? xmlExpected = null, bool contrl = false, ByteCase? bytesCase = null, ReleasedDocumentSample? document = null,
+            Func<RegressionCasePostgresTestSupport, Task>? beforeCaseSave = null)
         {
             documents |= document is not null || interchanges || shipment || contrl;
             var runs = await RegressionRunPostgresTestSupport.CreateAsync(fixture, migrations, bytesCase is not null ? value => new(
@@ -434,7 +435,7 @@ public sealed class BuildPersistenceTests(PostgresFixture fixture)
                 new(PreviewTargetSelection.All, value.Replay.CurrentDateTime, value.Replay.Limits, new(null, document is not null ? document.Input : contrl ? Encoding.ASCII.GetBytes(DocumentPreviewTestData.Contrl) : shipment ? Shipment945Fixture.Input : DocumentPreviewTestData.Input("x12")), [], []),
                 Braid.Application.Regression.RegressionComparisonService.ExactBytesPolicy,
                 Braid.Application.Regression.RegressionOutputSet.Capture([Braid.Application.Regression.RegressionOutput.Capture(
-                    Braid.Application.Regression.RegressionOutputKey.Primary, document is not null ? document.Expected : contrl ? DocumentPreviewTestData.ContrlExpected : shipment ? (nativeBytes is null ? Shipment945Fixture.Expected : Shipment945Fixture.NativeExpected) : DocumentPreviewTestData.Input("x12"), mediaType: contrl ? "application/edifact" : "application/edi-x12")])) : null, nativeBytes);
+                    Braid.Application.Regression.RegressionOutputKey.Primary, document is not null ? document.Expected : contrl ? DocumentPreviewTestData.ContrlExpected : shipment ? (nativeBytes is null ? Shipment945Fixture.Expected : Shipment945Fixture.NativeExpected) : DocumentPreviewTestData.Input("x12"), mediaType: contrl ? "application/edifact" : "application/edi-x12")])) : null, nativeBytes, beforeCaseSave);
             PostgresBuildStore? store = null;
             try
             {

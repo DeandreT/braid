@@ -1,0 +1,651 @@
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+index 8f66fac..ac5b0e4 100644
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -25,6 +26,7 @@
+ #include "chrome/browser/devtools/protocol/target_handler.h"
+ #include "chrome/browser/extensions/extension_tab_util.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/policy/developer_tools_policy_handler.h"
+ #include "chrome/browser/policy/profile_policy_connector.h"
+ #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
+@@ -177,6 +179,23 @@ bool GetExtensionInfo(content::WebContents* wc,
+ 
+ ChromeDevToolsManagerDelegate* g_instance;
+ 
++bool BeforeBrowserShutdown() {
++  return !browser_shutdown::HasShutdownStarted() &&
++         !browser_shutdown::IsTryingToQuit();
++}
++
++void RequestBrowserExit(base::OnceClosure ordinary_close) {
++  if (ordinary_close && BeforeBrowserShutdown())
++    std::move(ordinary_close).Run();
++  ChromeDevToolsManagerDelegate::AllowBrowserToClose();
++  chrome::ExitIgnoreUnloadHandlers();
++}
++
++void PostBrowserCloseTask(base::OnceClosure ordinary_close) {
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&RequestBrowserExit, std::move(ordinary_close)));
++}
++
+ }  // namespace
+ 
+ // static
+@@ -581,13 +600,15 @@ void ChromeDevToolsManagerDelegate::ResetAndroidDeviceManagerForTesting() {
+ 
+ // static
+ void ChromeDevToolsManagerDelegate::CloseBrowserSoon() {
+-  content::GetUIThreadTaskRunner({})->PostTask(
+-      FROM_HERE, base::BindOnce([]() {
+-        // Do not keep the application running anymore, we got an explicit
+-        // request to close.
+-        AllowBrowserToClose();
+-        chrome::ExitIgnoreUnloadHandlers();
+-      }));
++  // The pipe's disconnect fallback schedules exit without accepting a command.
++  PostBrowserCloseTask({});
++}
++
++// static
++void ChromeDevToolsManagerDelegate::CloseBrowserSoonForCommand(
++    content::DevToolsAgentHostClientChannel* channel) {
++  PostBrowserCloseTask(
++      content::BraidBrowserCloseAccepted(channel, BeforeBrowserShutdown()));
+ }
+ 
+ // static
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.h b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+index 5a1fb50..f73b079 100644
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.h
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+@@ -54,6 +54,8 @@ class ChromeDevToolsManagerDelegate : public content::DevToolsManagerDelegate,
+ 
+   // Closes browser soon, not in the current task.
+   static void CloseBrowserSoon();
++  static void CloseBrowserSoonForCommand(
++      content::DevToolsAgentHostClientChannel* channel);
+ 
+   // Release browser keep alive allowing browser to close.
+   static void AllowBrowserToClose();
+diff --git a/chrome/browser/devtools/chrome_devtools_session.cc b/chrome/browser/devtools/chrome_devtools_session.cc
+index a93a5d2..71c78e4 100644
+--- a/chrome/browser/devtools/chrome_devtools_session.cc
++++ b/chrome/browser/devtools/chrome_devtools_session.cc
+@@ -117,8 +117,8 @@ ChromeDevToolsSession::ChromeDevToolsSession(
+   }
+   if (IsDomainAvailableToUntrustedClient<BrowserHandler>() ||
+       channel->GetClient()->IsTrusted()) {
+-    browser_handler_ =
+-        std::make_unique<BrowserHandler>(dispatcher(), agent_host->GetId());
++    browser_handler_ = std::make_unique<BrowserHandler>(
++        dispatcher(), agent_host->GetId(), channel);
+   }
+   if (IsDomainAvailableToUntrustedClient<SystemInfoHandler>() ||
+       channel->GetClient()->IsTrusted()) {
+diff --git a/chrome/browser/devtools/protocol/browser_handler.cc b/chrome/browser/devtools/protocol/browser_handler.cc
+index 6af060d..76a13df 100644
+--- a/chrome/browser/devtools/protocol/browser_handler.cc
++++ b/chrome/browser/devtools/protocol/browser_handler.cc
+@@ -25,6 +25,7 @@
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_agent_host_client_channel.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -79,8 +80,9 @@ std::unique_ptr<protocol::Browser::Bounds> GetBrowserWindowBounds(
+ }  // namespace
+ 
+ BrowserHandler::BrowserHandler(protocol::UberDispatcher* dispatcher,
+-                               const std::string& target_id)
+-    : target_id_(target_id) {
++                               const std::string& target_id,
++                               content::DevToolsAgentHostClientChannel* channel)
++    : target_id_(target_id), channel_(channel) {
+   // Dispatcher can be null in tests.
+   if (dispatcher) {
+     protocol::Browser::Dispatcher::wire(dispatcher, this);
+@@ -139,7 +141,7 @@ Response BrowserHandler::GetWindowBounds(
+ }
+ 
+ Response BrowserHandler::Close() {
+-  ChromeDevToolsManagerDelegate::CloseBrowserSoon();
++  ChromeDevToolsManagerDelegate::CloseBrowserSoonForCommand(channel_);
+   return Response::Success();
+ }
+ 
+diff --git a/chrome/browser/devtools/protocol/browser_handler.h b/chrome/browser/devtools/protocol/browser_handler.h
+index e1424aa..c06beff 100644
+--- a/chrome/browser/devtools/protocol/browser_handler.h
++++ b/chrome/browser/devtools/protocol/browser_handler.h
+@@ -6,12 +6,18 @@
+ #define CHROME_BROWSER_DEVTOOLS_PROTOCOL_BROWSER_HANDLER_H_
+ 
+ #include "base/containers/flat_set.h"
++#include "base/memory/raw_ptr.h"
+ #include "chrome/browser/devtools/protocol/browser.h"
+ 
++namespace content {
++class DevToolsAgentHostClientChannel;
++}
++
+ class BrowserHandler : public protocol::Browser::Backend {
+  public:
+   BrowserHandler(protocol::UberDispatcher* dispatcher,
+-                 const std::string& target_id);
++                 const std::string& target_id,
++                 content::DevToolsAgentHostClientChannel* channel = nullptr);
+ 
+   BrowserHandler(const BrowserHandler&) = delete;
+   BrowserHandler& operator=(const BrowserHandler&) = delete;
+@@ -44,6 +50,7 @@ class BrowserHandler : public protocol::Browser::Backend {
+  private:
+   base::flat_set<std::string> contexts_with_overridden_permissions_;
+   std::string target_id_;
++  const raw_ptr<content::DevToolsAgentHostClientChannel> channel_;
+ };
+ 
+ #endif  // CHROME_BROWSER_DEVTOOLS_PROTOCOL_BROWSER_HANDLER_H_
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 7061443..6e940db 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -835,6 +835,8 @@ source_set("browser") {
+     "devtools/protocol/audits_handler.h",
+     "devtools/protocol/background_service_handler.cc",
+     "devtools/protocol/background_service_handler.h",
++    "devtools/protocol/braid_ordinary_close.cc",
++    "devtools/protocol/braid_ordinary_close.h",
+     "devtools/protocol/browser_handler.cc",
+     "devtools/protocol/browser_handler.h",
+     "devtools/protocol/debugger_handler.cc",
+diff --git a/content/browser/browser_main_runner_impl.cc b/content/browser/browser_main_runner_impl.cc
+index 6590fdf..f139b63 100644
+--- a/content/browser/browser_main_runner_impl.cc
++++ b/content/browser/browser_main_runner_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/browser_main_runner_impl.h"
++#include "content/browser/devtools/protocol/braid_ordinary_close.h"
+ #include "content/browser/devtools/protocol/braid_receiver.h"
+ 
+ #include <memory>
+@@ -159,6 +160,7 @@ int BrowserMainRunnerImpl::Run() {
+ void BrowserMainRunnerImpl::Shutdown() {
+   CHECK(initialization_started_, base::NotFatalUntil::M159);
+   CHECK(!is_shutdown_, base::NotFatalUntil::M159);
++  protocol::BraidOrdinaryBrowserShutdownStarted();
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   // Reduces shutdown hangs on CrOS.
+@@ -182,6 +184,7 @@ void BrowserMainRunnerImpl::Shutdown() {
+     main_loop_.reset(nullptr);
+ 
+     is_shutdown_ = true;
++    protocol::BraidOrdinaryBrowserCleanupComplete();
+     protocol::BraidReceiptBrowserShutdown();
+   }
+ }
+diff --git a/content/browser/devtools/devtools_agent_host_impl.cc b/content/browser/devtools/devtools_agent_host_impl.cc
+index 44ffa91..32aa3bf 100644
+--- a/content/browser/devtools/devtools_agent_host_impl.cc
++++ b/content/browser/devtools/devtools_agent_host_impl.cc
+@@ -20,6 +20,7 @@
+ #include "content/browser/devtools/devtools_http_handler.h"
+ #include "content/browser/devtools/devtools_manager.h"
+ #include "content/browser/devtools/devtools_pipe_handler.h"
++#include "content/browser/devtools/devtools_session.h"
+ #include "content/browser/devtools/devtools_stream_file.h"
+ #include "content/browser/devtools/forwarding_agent_host.h"
+ #include "content/browser/devtools/render_frame_devtools_agent_host.h"
+@@ -81,9 +82,9 @@ void SetDevToolsHttpHandler(std::unique_ptr<DevToolsHttpHandler> handler) {
+   GetDevToolsHttpHandler() = std::move(handler);
+ }
+ 
+-void SetDevToolsPipeHandler(std::unique_ptr<DevToolsPipeHandler> handler) {
++std::unique_ptr<DevToolsPipeHandler>& GetDevToolsPipeHandler() {
+   static base::NoDestructor<std::unique_ptr<DevToolsPipeHandler>> instance;
+-  *instance = std::move(handler);
++  return *instance;
+ }
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -230,8 +231,8 @@ void DevToolsAgentHost::StartRemoteDebuggingPipeHandler(
+     return;
+   }
+ #endif
+-  SetDevToolsPipeHandler(std::make_unique<DevToolsPipeHandler>(
+-      read_fd, write_fd, std::move(on_disconnect)));
++  GetDevToolsPipeHandler() = std::make_unique<DevToolsPipeHandler>(
++      read_fd, write_fd, std::move(on_disconnect));
+ }
+ 
+ // static
+@@ -249,7 +250,19 @@ std::string DevToolsAgentHost::GetRemoteDebuggingServerAddress() {
+ 
+ // static
+ void DevToolsAgentHost::StopRemoteDebuggingPipeHandler() {
+-  SetDevToolsPipeHandler(nullptr);
++  GetDevToolsPipeHandler().reset();
++}
++
++// static
++base::WeakPtr<DevToolsPipeHandler> DevToolsPipeHandler::GetForBraidRoot(
++    DevToolsSession& root) {
++  const auto& pipe = GetDevToolsPipeHandler();
++  if (!pipe || pipe->shutting_down_ || !pipe->on_disconnect_ ||
++      root.GetRootSession() != &root || root.GetClient() != pipe.get() ||
++      root.GetAgentHost() != pipe->browser_target_.get()) {
++    return {};
++  }
++  return pipe->weak_factory_.GetWeakPtr();
+ }
+ 
+ DevToolsAgentHostImpl::DevToolsAgentHostImpl(const std::string& id)
+diff --git a/content/browser/devtools/devtools_pipe_handler.cc b/content/browser/devtools/devtools_pipe_handler.cc
+index 8e4ecc1..f4a5036 100644
+--- a/content/browser/devtools/devtools_pipe_handler.cc
++++ b/content/browser/devtools/devtools_pipe_handler.cc
+@@ -3,7 +3,6 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/devtools/devtools_pipe_handler.h"
+-#include "content/browser/devtools/protocol/braid_receiver.h"
+ 
+ #include "base/containers/span.h"
+ #include "base/task/thread_pool.h"
+@@ -35,6 +34,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/threading/thread.h"
++#include "content/browser/devtools/protocol/braid_ordinary_close.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/devtools_agent_host.h"
+@@ -444,8 +444,8 @@ void DevToolsPipeHandler::Shutdown() {
+ 
+   const bool reader_closed = PipeIOBase::Shutdown(std::move(pipe_reader_));
+   const bool writer_closed = PipeIOBase::Shutdown(std::move(pipe_writer_));
+-  if (reader_closed && writer_closed)
+-    protocol::BraidReceiptPipeShutdown(target);
++  protocol::BraidOrdinaryPipeShutdown(*this, target, reader_closed,
++                                      writer_closed);
+ }
+ 
+ DevToolsPipeHandler::~DevToolsPipeHandler() {
+@@ -458,6 +458,7 @@ void DevToolsPipeHandler::HandleMessage(std::vector<uint8_t> message) {
+ }
+ 
+ void DevToolsPipeHandler::OnDisconnect() {
++  protocol::BraidOrdinaryPipeDisconnected(*this);
+   if (on_disconnect_)
+     std::move(on_disconnect_).Run();
+ }
+diff --git a/content/browser/devtools/devtools_pipe_handler.h b/content/browser/devtools/devtools_pipe_handler.h
+index 4615515..5c972b6 100644
+--- a/content/browser/devtools/devtools_pipe_handler.h
++++ b/content/browser/devtools/devtools_pipe_handler.h
+@@ -12,6 +12,7 @@
+ 
+ namespace content {
+ 
++class DevToolsSession;
+ class PipeReaderBase;
+ class PipeWriterBase;
+ 
+@@ -26,6 +27,9 @@ class DevToolsPipeHandler : public DevToolsAgentHostClient {
+ 
+   ~DevToolsPipeHandler() override;
+ 
++  // Only the still-connected launch pipe's own top-level browser session.
++  static base::WeakPtr<DevToolsPipeHandler> GetForBraidRoot(DevToolsSession&);
++
+   void HandleMessage(std::vector<uint8_t> message);
+   void OnDisconnect();
+ 
+diff --git a/content/browser/devtools/devtools_session.h b/content/browser/devtools/devtools_session.h
+index a4f4337..6be30a8 100644
+--- a/content/browser/devtools/devtools_session.h
++++ b/content/browser/devtools/devtools_session.h
+@@ -100,6 +100,9 @@ class DevToolsSession : public protocol::FrontendChannel,
+   content::DevToolsAgentHostClient* GetClient() override;
+ 
+   DevToolsSession* GetRootSession();
++  base::WeakPtr<DevToolsSession> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
+ 
+   // Browser-only sessions do not talk to mojom::DevToolsAgent, but instead
+   // handle all protocol messages locally in the browser process.
+diff --git a/content/browser/devtools/protocol/braid_ordinary_close.cc b/content/browser/devtools/protocol/braid_ordinary_close.cc
+new file mode 100644
+index 0000000..11d14be
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_ordinary_close.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/browser/devtools/protocol/braid_ordinary_close.h"
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "content/browser/devtools/devtools_pipe_handler.h"
++#include "content/browser/devtools/devtools_session.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_agent_host_client_channel.h"
++
++namespace content {
++namespace {
++
++struct CloseWitness {
++  protocol::BraidOrdinaryCloseState state;
++  base::WeakPtr<DevToolsSession> root;
++  base::WeakPtr<DevToolsPipeHandler> pipe;
++};
++
++CloseWitness& Witness() {
++  static base::NoDestructor<CloseWitness> witness;
++  return *witness;
++}
++
++}  // namespace
++
++base::OnceClosure BraidBrowserCloseAccepted(
++    DevToolsAgentHostClientChannel* channel,
++    bool before_shutdown) {
++  auto& witness = Witness();
++  // Comparing a live weak pointer to the public channel accounts for the
++  // DevToolsSession base subobject and rejects address reuse after detachment.
++  const bool original =
++      channel && witness.root.get() == channel && witness.pipe &&
++      witness.pipe.get() == channel->GetClient();
++  if (!witness.state.Accept(original,
++                            original ? channel->GetAgentHost()->GetId() : "",
++                            before_shutdown)) {
++    return {};
++  }
++  return base::BindOnce([] { Witness().state.RequestExit(); });
++}
++
++namespace protocol {
++
++bool ArmBraidOrdinaryClose(DevToolsSession& root, BraidCloseOwner owner) {
++  auto pipe = DevToolsPipeHandler::GetForBraidRoot(root);
++  if (!pipe)
++    return false;
++  auto& witness = Witness();
++  if (!witness.state.Arm(root.GetAgentHost()->GetId(), owner))
++    return false;
++  witness.root = root.GetWeakPtr();
++  witness.pipe = std::move(pipe);
++  return true;
++}
++
++bool ConsumeBraidOrdinaryCloseAfterCleanup(BraidCloseOwner owner) {
++  return Witness().state.Consume(owner);
++}
++
++void BraidOrdinaryPipeDisconnected(DevToolsPipeHandler& pipe) {
++  auto& witness = Witness();
++  witness.state.Disconnect(witness.pipe.get() == &pipe);
++}
++
++void BraidOrdinaryPipeShutdown(DevToolsPipeHandler& pipe,
++                               const std::string& target,
++                               bool reader_closed,
++                               bool writer_closed) {
++  auto& witness = Witness();
++  witness.state.PipeShutdown(witness.pipe.get() == &pipe, target, reader_closed,
++                             writer_closed);
++}
++
++void BraidOrdinaryBrowserShutdownStarted() {
++  Witness().state.BrowserShutdownStarted();
++}
++
++void BraidOrdinaryBrowserCleanupComplete() {
++  Witness().state.BrowserCleanupComplete();
++}
++
++}  // namespace protocol
++}  // namespace content
+diff --git a/content/browser/devtools/protocol/braid_ordinary_close.h b/content/browser/devtools/protocol/braid_ordinary_close.h
+new file mode 100644
+index 0000000..9307169
+--- /dev/null
++++ b/content/browser/devtools/protocol/braid_ordinary_close.h
+@@ -0,0 +1,126 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_ORDINARY_CLOSE_H_
++#define CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_ORDINARY_CLOSE_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++namespace content {
++class DevToolsPipeHandler;
++class DevToolsSession;
++
++namespace protocol {
++
++enum class BraidCloseOwner { kDocumentReceipt, kProducerJournal };
++
++// One terminal signer in the process. Only a live original browser root on
++// the launch pipe can arm. A different owner's consume never takes its turn.
++bool ArmBraidOrdinaryClose(DevToolsSession& root, BraidCloseOwner owner);
++bool ConsumeBraidOrdinaryCloseAfterCleanup(BraidCloseOwner owner);
++
++void BraidOrdinaryPipeDisconnected(DevToolsPipeHandler& pipe);
++void BraidOrdinaryPipeShutdown(DevToolsPipeHandler& pipe,
++                               const std::string& target,
++                               bool reader_closed,
++                               bool writer_closed);
++void BraidOrdinaryBrowserShutdownStarted();
++void BraidOrdinaryBrowserCleanupComplete();
++
++// Browser main sequence. Identity checks use the live channel and pipe; only
++// the independently generated target ID needs to survive their destruction.
++class BraidOrdinaryCloseState {
++ public:
++  BraidOrdinaryCloseState() = default;
++  BraidOrdinaryCloseState(const BraidOrdinaryCloseState&) = delete;
++  BraidOrdinaryCloseState& operator=(const BraidOrdinaryCloseState&) = delete;
++
++  bool Arm(std::string target, BraidCloseOwner owner) {
++    if (phase_ != Phase::kUnused || target.empty())
++      return false;
++    target_ = std::move(target);
++    owner_ = owner;
++    phase_ = Phase::kArmed;
++    return true;
++  }
++
++  bool Accept(bool original_session,
++              std::string_view target,
++              bool before_shutdown) {
++    if (phase_ != Phase::kArmed || !original_session || target_ != target ||
++        !before_shutdown) {
++      phase_ = Phase::kRefused;
++      return false;
++    }
++    phase_ = Phase::kAccepted;
++    return true;
++  }
++
++  // Only the accepted command's posted UI task can reach this transition.
++  void RequestExit() {
++    if (phase_ != Phase::kAccepted || exit_requested_)
++      phase_ = Phase::kRefused;
++    else
++      exit_requested_ = true;
++  }
++
++  void Disconnect(bool original_pipe) {
++    // OnDisconnect may schedule precisely the same exit as Browser.close.
++    // Observing it after acceptance is allowed; it cannot supply acceptance.
++    if (phase_ == Phase::kUnused || (original_pipe && phase_ == Phase::kArmed))
++      phase_ = Phase::kRefused;
++  }
++
++  void PipeShutdown(bool original_pipe,
++                    std::string_view target,
++                    bool reader_closed,
++                    bool writer_closed) {
++    if (!original_pipe)
++      return;
++    if (phase_ != Phase::kAccepted || pipe_closed_ || target_ != target ||
++        !reader_closed || !writer_closed) {
++      phase_ = Phase::kRefused;
++    } else {
++      pipe_closed_ = true;
++    }
++  }
++
++  void BrowserShutdownStarted() {
++    if (phase_ != Phase::kAccepted || !exit_requested_ || shutdown_started_)
++      phase_ = Phase::kRefused;
++    else
++      shutdown_started_ = true;
++  }
++
++  void BrowserCleanupComplete() {
++    if (phase_ == Phase::kAccepted && shutdown_started_ && pipe_closed_)
++      phase_ = Phase::kReady;
++    else
++      phase_ = Phase::kRefused;
++  }
++
++  bool Consume(BraidCloseOwner owner) {
++    if (phase_ != Phase::kReady || owner_ != owner)
++      return false;
++    phase_ = Phase::kConsumed;
++    return true;
++  }
++
++ private:
++  enum class Phase { kUnused, kArmed, kAccepted, kReady, kConsumed, kRefused };
++  Phase phase_ = Phase::kUnused;
++  std::string target_;
++  std::optional<BraidCloseOwner> owner_;
++  bool exit_requested_ = false;
++  bool pipe_closed_ = false;
++  bool shutdown_started_ = false;
++};
++
++}  // namespace protocol
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_DEVTOOLS_PROTOCOL_BRAID_ORDINARY_CLOSE_H_
+diff --git a/content/browser/devtools/protocol/braid_receiver.h b/content/browser/devtools/protocol/braid_receiver.h
+index 8b16255..964cd5c 100644
+--- a/content/browser/devtools/protocol/braid_receiver.h
++++ b/content/browser/devtools/protocol/braid_receiver.h
+@@ -6,7 +6,6 @@ namespace content {class RenderFrameHost;namespace protocol {
+ void BindBraidReceiver(RenderFrameHost*,mojo::PendingReceiver<blink::mojom::BraidReceiver>);
+ void BindBraidDocumentReceipt(
+     RenderFrameHost*, mojo::PendingReceiver<blink::mojom::BraidDocumentReceipt>);
+-void BraidReceiptPipeShutdown(const std::string& browser_target);
+ void BraidReceiptBrowserShutdown();
+ }}
+ #endif
+diff --git a/content/browser/devtools/protocol/browser_handler.cc b/content/browser/devtools/protocol/browser_handler.cc
+index 4f97f5f..9fe78b5 100644
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -8,6 +8,7 @@
+ #include "content/browser/devtools/protocol/braid_inventory.h"
+ #include "content/browser/devtools/protocol/braid_receiver.h"
+ #include "content/browser/devtools/protocol/braid_document_receipt_log.h"
++#include "content/browser/devtools/protocol/braid_ordinary_close.h"
+ #include "base/no_destructor.h"
+ #include "base/process/process_handle.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+@@ -237,11 +238,9 @@ std::string ReceiptStatement(const BraidInventory& run,
+ // context.
+ struct DocumentReceiptEnd {
+   std::shared_ptr<BraidInventory> run;
+-  std::string browser_target;
+   std::string journal;
+   crypto::keypair::PrivateKey signing_key =
+       crypto::keypair::PrivateKey::GenerateEd25519();
+-  bool pipe_shutdown = false;
+ };
+ 
+ std::unique_ptr<DocumentReceiptEnd>& ReceiptEnd() {
+@@ -341,24 +340,20 @@ Response BrowserHandler::ArmBraidDocumentReceiptEnd(
+     braid_->document_receipts.Fail();
+     return Response::ServerError("invalid durable document receipt");
+   }
++  if (!ArmBraidOrdinaryClose(*session(), BraidCloseOwner::kDocumentReceipt))
++    return Response::ServerError("original browser close witness unavailable");
+   auto end = std::make_unique<DocumentReceiptEnd>();
+   end->run = braid_;
+-  end->browser_target = session()->GetAgentHost()->GetId();
+   end->journal = journal;
+   *public_key = base::HexEncodeLower(end->signing_key.ToEd25519PublicKey());
+   ReceiptEnd() = std::move(end);
+   return Response::Success();
+ }
+ 
+-void BraidReceiptPipeShutdown(const std::string& browser_target) {
+-  auto& end = ReceiptEnd();
+-  if (end && end->browser_target == browser_target)
+-    end->pipe_shutdown = true;
+-}
+-
+ void BraidReceiptBrowserShutdown() {
+   auto end = std::move(ReceiptEnd());
+-  if (!end || !end->pipe_shutdown || !DocumentReceiptsSettled(*end->run))
++  if (!end || !DocumentReceiptsSettled(*end->run) ||
++      !ConsumeBraidOrdinaryCloseAfterCleanup(BraidCloseOwner::kDocumentReceipt))
+     return;
+   const std::string terminal =
+       "browser-shutdown:" + base::NumberToString(base::GetCurrentProcId()) +
+diff --git a/content/public/browser/devtools_agent_host_client_channel.h b/content/public/browser/devtools_agent_host_client_channel.h
+index 337b0db..0bfc1bf 100644
+--- a/content/public/browser/devtools_agent_host_client_channel.h
++++ b/content/public/browser/devtools_agent_host_client_channel.h
+@@ -7,6 +7,7 @@
+ 
+ #include <vector>
+ 
++#include "base/functional/callback_forward.h"
+ #include "content/common/content_export.h"
+ #include "content/public/browser/devtools_agent_host_client.h"
+ 
+@@ -40,6 +41,13 @@ class CONTENT_EXPORT DevToolsAgentHostClientChannel {
+   virtual ~DevToolsAgentHostClientChannel() = default;
+ };
+ 
++// Optional fixture notification from the embedder's Browser.close handler.
++// Only its posted exit task may run the returned closure, before initiating
++// shutdown. A disconnect or other exit path must not obtain this closure.
++CONTENT_EXPORT base::OnceClosure BraidBrowserCloseAccepted(
++    DevToolsAgentHostClientChannel* channel,
++    bool before_shutdown);
++
+ }  // namespace content
+ 
+ #endif  // CONTENT_PUBLIC_BROWSER_DEVTOOLS_AGENT_HOST_CLIENT_CHANNEL_H_

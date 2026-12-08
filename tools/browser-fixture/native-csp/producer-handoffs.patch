@@ -1,0 +1,609 @@
+diff --git a/content/browser/loader/keep_alive_url_loader.cc b/content/browser/loader/keep_alive_url_loader.cc
+index 0d075d873690c452b12b676b8bc6abcdd291a770..25e99a89b64ac3faca2451d57a2d9ae1bdc39523 100644
+--- a/content/browser/loader/keep_alive_url_loader.cc
++++ b/content/browser/loader/keep_alive_url_loader.cc
+@@ -23,6 +23,7 @@
+ #include "base/trace_event/typed_macros.h"
+ #include "base/unguessable_token.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/renderer_host/mixed_content_checker.h"
+ #include "content/browser/renderer_host/policy_container_host.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+@@ -184,6 +185,7 @@ class KeepAliveURLLoaderCSPContext final : public network::CSPContext {
+   void ReportContentSecurityPolicyViolation(
+       network::mojom::CSPViolationPtr violation_params) final {
+     // TODO(crbug.com/40236167): Support reporting violation w/o renderer.
++    protocol::BraidProducerRefuse(nullptr, "browser-keepalive-csp-no-receiver");
+   }
+   void SanitizeDataForUseInCspViolation(
+       network::mojom::CSPDirectiveName directive,
+diff --git a/content/browser/renderer_host/render_frame_host_csp_context.cc b/content/browser/renderer_host/render_frame_host_csp_context.cc
+index ecd7c5e167e687ae3062a7513c32d4076bf254dd..33a4a7bdd7253a3e2fb632d8c58950f2762ddc26 100644
+--- a/content/browser/renderer_host/render_frame_host_csp_context.cc
++++ b/content/browser/renderer_host/render_frame_host_csp_context.cc
+@@ -6,8 +6,10 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "services/network/public/mojom/content_security_policy.mojom.h"
++#include "third_party/blink/public/mojom/frame/frame.mojom.h"
+ 
+ namespace content {
+ 
+@@ -17,10 +19,28 @@ RenderFrameHostCSPContext::RenderFrameHostCSPContext(
+ 
+ void RenderFrameHostCSPContext::ReportContentSecurityPolicyViolation(
+     network::mojom::CSPViolationPtr violation_params) {
+-  if (!render_frame_host_)
++  if (!render_frame_host_) {
++    protocol::BraidProducerRefuse(nullptr, "browser-csp-original-gone");
+     return;
++  }
++  // This is the receiver's no-DOM branch, not a report-only HTTP policy.
++  // Reserve on the browser UI sequence before publishing the ordinary IPC.
++  const bool no_dom = violation_params->effective_directive == "frame-ancestors";
++  blink::mojom::BraidCspHandoffPtr handoff;
++  if (uint32_t id = protocol::BraidBrowserCspSend(*render_frame_host_, no_dom)) {
++    using State = RenderFrameHostImpl::LifecycleStateImpl;
++    const auto state = render_frame_host_->lifecycle_state();
++    if (state == State::kSpeculative || state == State::kPendingCommit) {
++      protocol::BraidProducerRefuse(render_frame_host_->GetBrowserContext(),
++                                    "browser-csp-ambiguous-document");
++    } else {
++      handoff = blink::mojom::BraidCspHandoff::New(
++          id, render_frame_host_->GetDocumentToken());
++    }
++  }
+   render_frame_host_->GetAssociatedLocalFrame()
+-      ->ReportContentSecurityPolicyViolation(std::move(violation_params));
++      ->ReportContentSecurityPolicyViolation(std::move(violation_params),
++                                            std::move(handoff));
+ }
+ 
+ void RenderFrameHostCSPContext::SanitizeDataForUseInCspViolation(
+diff --git a/content/public/test/fake_local_frame.cc b/content/public/test/fake_local_frame.cc
+index 75e024a8757b1444c46cab43245e0c914e3c8bd3..c722aa2c8d11ee092fbf3af8e03b0265f9206482 100644
+--- a/content/public/test/fake_local_frame.cc
++++ b/content/public/test/fake_local_frame.cc
+@@ -113,7 +113,8 @@ void FakeLocalFrame::AdvanceFocusInFrame(
+ void FakeLocalFrame::AdvanceFocusForIME(blink::mojom::FocusType focus_type) {}
+ 
+ void FakeLocalFrame::ReportContentSecurityPolicyViolation(
+-    network::mojom::CSPViolationPtr violation) {}
++    network::mojom::CSPViolationPtr violation,
++    blink::mojom::BraidCspHandoffPtr handoff) {}
+ 
+ void FakeLocalFrame::DidUpdateFramePolicy(
+     const blink::FramePolicy& frame_policy) {}
+diff --git a/content/public/test/fake_local_frame.h b/content/public/test/fake_local_frame.h
+index 8ce2f517e0336b05ead1e51415f6617e54eb59fe..3cfec4954367fd02ada17a5715761ca0f23f2e42 100644
+--- a/content/public/test/fake_local_frame.h
++++ b/content/public/test/fake_local_frame.h
+@@ -94,7 +94,8 @@ class FakeLocalFrame : public blink::mojom::LocalFrame {
+                                source_frame_token) override;
+   void AdvanceFocusForIME(blink::mojom::FocusType focus_type) override;
+   void ReportContentSecurityPolicyViolation(
+-      network::mojom::CSPViolationPtr violation) override;
++      network::mojom::CSPViolationPtr violation,
++      blink::mojom::BraidCspHandoffPtr handoff) override;
+   void DidUpdateFramePolicy(const blink::FramePolicy& frame_policy) override;
+   void PostMessageEvent(
+       const std::optional<blink::RemoteFrameToken>& source_frame_token,
+diff --git a/third_party/blink/public/mojom/frame/frame.mojom b/third_party/blink/public/mojom/frame/frame.mojom
+index a5e66ee60ee97ed7008dfa965d769180fc9b9baa..ecfca229ce8c66935dac954afeee19f8cb8289b3 100644
+--- a/third_party/blink/public/mojom/frame/frame.mojom
++++ b/third_party/blink/public/mojom/frame/frame.mojom
+@@ -800,6 +800,14 @@ interface NonAssociatedLocalFrameHost {
+   MaybeStartOutermostMainFrameNavigation(array<url.mojom.Url> urls);
+ };
+ 
++// Qualification metadata for a single ordinary LocalFrame CSP notification.
++// The token identifies the intended document for accounting only; it never
++// changes where Chromium routes or dispatches the violation.
++struct BraidCspHandoff {
++  uint32 id;
++  DocumentToken document;
++};
++
+ // Implemented in Blink, this interface defines frame-specific methods that will
+ // be invoked from the browser process (e.g. content::RenderFrameHostImpl).
+ //
+@@ -982,7 +990,8 @@ interface LocalFrame {
+ 
+   // Notifies the document navigation was blocked because a content security
+   // policy was violated.
+-  ReportContentSecurityPolicyViolation(network.mojom.CSPViolation violation);
++  ReportContentSecurityPolicyViolation(network.mojom.CSPViolation violation,
++                                       BraidCspHandoff? handoff);
+ 
+   // Notifies the frame that its parent has changed the frame's sandbox flags or
+   // container policy.
+diff --git a/third_party/blink/renderer/core/frame/build.gni b/third_party/blink/renderer/core/frame/build.gni
+index 22a413e86a47e7619a0074dcf3cfd7a48ae5f69f..3f5420258fe7d5e93463285716b9d5818e1be169 100644
+--- a/third_party/blink/renderer/core/frame/build.gni
++++ b/third_party/blink/renderer/core/frame/build.gni
+@@ -34,6 +34,8 @@ blink_core_sources_frame = [
+   "csp/csp_violation_report_body.h",
+   "csp/execution_context_csp_delegate.cc",
+   "csp/execution_context_csp_delegate.h",
++  "csp/braid_producer_handoff.cc",
++  "csp/braid_producer_handoff.h",
+   "csp/source_list_directive.cc",
+   "csp/source_list_directive.h",
+   "csp/trusted_types_directive.cc",
+diff --git a/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.cc b/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9a812f48aaa5ef0935e71e803cb5fbfbd2c5196
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.cc
+@@ -0,0 +1,119 @@
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
++
++#include <utility>
++
++#include "third_party/blink/public/mojom/frame/frame.mojom-blink.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_stream.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++thread_local BraidProducerHandoff::Scope* BraidProducerHandoff::active_ = nullptr;
++
++BraidProducerHandoff::BraidProducerHandoff(
++    LocalFrame& frame,
++    const mojom::blink::BraidCspHandoff* tag)
++    : frame_(frame),
++      window_(frame.DomWindow()),
++      document_(frame.GetDocument()),
++      tag_(tag) {
++  if (!window_)
++    return;
++  if (!tag_) {
++    // An untagged browser call at an enrolled receiver isn't Blink-local.
++    RefuseUntrackedHandoff(window_, "untagged-browser-csp");
++    return;
++  }
++  // Never acknowledge or poison a replacement's stream on behalf of the
++  // original. Its browser-side send stays outstanding if the original is gone.
++  if (document_ && tag_->document == document_->Token()) {
++    auto stream = BraidProducerStream::From(window_);
++    if (stream && stream->Matches(String::FromUtf8(tag_->document.ToString())))
++      stream_ = std::move(stream);
++  }
++}
++
++BraidProducerHandoff::~BraidProducerHandoff() {
++  if (!stream_)
++    return;
++  if (!IsOriginal(window_) ||
++      (state_ != State::kDom && state_ != State::kNoDom)) {
++    stream_->Lost();
++    return;
++  }
++  stream_->Received(tag_->id, state_ == State::kNoDom);
++}
++
++bool BraidProducerHandoff::IsOriginal(const ExecutionContext* context) const {
++  return stream_ && tag_->id && context == window_ &&
++         !window_->IsContextDestroyed() && frame_.DomWindow() == window_ &&
++         window_->GetFrame() == &frame_ && frame_.GetDocument() == document_ &&
++         document_->domWindow() == window_ &&
++         document_->Token() == tag_->document &&
++         BraidProducerStream::From(window_) == stream_;
++}
++
++BraidProducerHandoff::Scope::Scope(
++    BraidProducerHandoff* handoff,
++    const SecurityPolicyViolationEventInit* report_data)
++    : previous_(active_), handoff_(handoff), report_data_(report_data) {
++  active_ = this;
++}
++
++BraidProducerHandoff::Scope::~Scope() {
++  active_ = previous_;
++}
++
++uint32_t BraidProducerHandoff::For(const ExecutionContext* context) {
++  if (!active_ || active_->report_data_ || !active_->handoff_)
++    return 0;
++  auto& handoff = *active_->handoff_;
++  if (!handoff.IsOriginal(context))
++    return 0;
++  if (handoff.state_ != State::kPending) {
++    handoff.state_ = State::kInvalid;
++    return 0;
++  }
++  handoff.state_ = State::kDom;
++  return handoff.tag_->id;
++}
++
++void BraidProducerHandoff::ReportBodyCreated(
++    const SecurityPolicyViolationEventInit& data,
++    const ReportBody& body) {
++  if (!active_ || !active_->handoff_ || active_->report_data_ != &data)
++    return;
++  if (active_->report_body_)
++    active_->handoff_->state_ = State::kInvalid;
++  active_->report_body_ = &body;
++}
++
++void BraidProducerHandoff::ReportBuffered(const ExecutionContext* context,
++                                          const ReportBody* body) {
++  if (!active_ || !body || active_->report_body_ != body)
++    return;
++  auto& handoff = *active_->handoff_;
++  if (handoff.IsOriginal(context)) {
++    handoff.state_ = handoff.state_ == State::kPending ? State::kBuffered
++                                                       : State::kInvalid;
++  }
++}
++
++void BraidProducerHandoff::NoDomIssueReturned(const LocalDOMWindow* window) {
++  state_ = state_ == State::kBuffered && IsOriginal(window) ? State::kNoDom
++                                                            : State::kInvalid;
++}
++
++void BraidProducerHandoff::RefuseUntrackedHandoff(ExecutionContext* context,
++                                                   const char* reason) {
++  if (!context)
++    return;
++  if (active_ && active_->handoff_ && active_->handoff_->IsOriginal(context))
++    active_->handoff_->state_ = State::kInvalid;
++  BraidProducerStream::RefuseFrom(context, reason);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h b/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..70d3b21309b772db4e065c2b64174c0d9f76ebc6
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h
+@@ -0,0 +1,76 @@
++// Native qualification of one browser -> LocalFrame CSP call.
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_HANDOFF_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_HANDOFF_H_
++
++#include <cstdint>
++#include <memory>
++
++#include "base/memory/stack_allocated.h"
++#include "third_party/blink/public/mojom/frame/frame.mojom-blink-forward.h"
++
++namespace blink {
++
++class BraidProducerStream;
++class Document;
++class ExecutionContext;
++class LocalDOMWindow;
++class LocalFrame;
++class ReportBody;
++class SecurityPolicyViolationEventInit;
++
++class BraidProducerHandoff {
++  STACK_ALLOCATED();
++
++ public:
++  BraidProducerHandoff(LocalFrame&, const mojom::blink::BraidCspHandoff*);
++  ~BraidProducerHandoff();
++  BraidProducerHandoff(const BraidProducerHandoff&) = delete;
++  BraidProducerHandoff& operator=(const BraidProducerHandoff&) = delete;
++
++  // Scoped only around the actual synchronous delegate call. A non-null
++  // report_data admits the exact report body; a null report_data admits one
++  // DOM production. A null handoff masks both (also for nested local work).
++  class Scope {
++    STACK_ALLOCATED();
++
++   public:
++    Scope(BraidProducerHandoff*, const SecurityPolicyViolationEventInit*);
++    ~Scope();
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++
++   private:
++    friend class BraidProducerHandoff;
++    Scope* const previous_;
++    BraidProducerHandoff* const handoff_;
++    const SecurityPolicyViolationEventInit* const report_data_;
++    const ReportBody* report_body_ = nullptr;
++  };
++
++  // Taken at Produced, before the networking task is posted. The delegate
++  // carries the production sequence through native dispatch and return.
++  static uint32_t For(const ExecutionContext*);
++  static void ReportBodyCreated(const SecurityPolicyViolationEventInit&,
++                                const ReportBody&);
++  static void ReportBuffered(const ExecutionContext*, const ReportBody*);
++  void NoDomIssueReturned(const LocalDOMWindow*);
++
++  // Reporting-service IPC and report-URI fetches have separate lifetimes.
++  // They have no terminal on the originating producer's stream.
++  static void RefuseUntrackedHandoff(ExecutionContext*, const char* reason);
++
++ private:
++  enum class State { kPending, kDom, kBuffered, kNoDom, kInvalid };
++  bool IsOriginal(const ExecutionContext*) const;
++  static thread_local Scope* active_;
++  LocalFrame& frame_;
++  LocalDOMWindow* const window_;
++  Document* const document_;
++  const mojom::blink::BraidCspHandoff* const tag_;
++  std::shared_ptr<BraidProducerStream> stream_;
++  State state_ = State::kPending;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_CSP_BRAID_PRODUCER_HANDOFF_H_
+diff --git a/third_party/blink/renderer/core/frame/csp/content_security_policy.cc b/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
+index c63500160a187c4f979912c9608d8365cbfc39bb..8553dc23696ebbd0422f8c9429e6b5e3a6b72c68 100644
+--- a/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
++++ b/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
+@@ -56,6 +56,7 @@
+ #include "third_party/blink/renderer/core/dom/dom_string_list.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
+ #include "third_party/blink/renderer/core/dom/events/event_queue.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
+ #include "third_party/blink/renderer/core/frame/csp/csp_directive_list.h"
+ #include "third_party/blink/renderer/core/frame/csp/csp_hash_report_body.h"
+ #include "third_party/blink/renderer/core/frame/csp/csp_source.h"
+@@ -1391,7 +1392,10 @@ void ContentSecurityPolicy::ReportViolation(
+     const String& source_prefix,
+     std::optional<base::UnguessableToken> issue_id,
+     std::optional<String> eval_hash,
+-    std::optional<String> url_hash) {
++    std::optional<String> url_hash,
++    BraidProducerHandoff* braid_handoff) {
++  // Nested reports (including ordinary Blink-local reports) start untagged.
++  BraidProducerHandoff::Scope suspend(nullptr, nullptr);
+   CHECK(violation_type == kURLViolation || blocked_url.IsEmpty() ||
+         violation_type == kSRIViolation);
+ 
+@@ -1437,20 +1441,29 @@ void ContentSecurityPolicy::ReportViolation(
+       !ShouldBypassContentSecurityPolicy(relevant_delegate->Url())) {
+     return;
+   }
+-  PostViolationReport(violation_data, context_frame, report_endpoints,
+-                      use_reporting_api);
++  {
++    BraidProducerHandoff::Scope reporting(context_frame ? braid_handoff : nullptr,
++                                          violation_data);
++    PostViolationReport(violation_data, context_frame, report_endpoints,
++                        use_reporting_api);
++  }
+ 
+   // Fire a violation event if we're working with a delegate and we don't have a
+   // `context_frame` (i.e. we're not processing 'frame-ancestors').
+-  if (delegate_ && !context_frame)
++  if (delegate_ && !context_frame) {
++    BraidProducerHandoff::Scope dispatch(braid_handoff, nullptr);
+     delegate_->DispatchViolationEvent(*violation_data, element);
++  }
+ 
+   AuditsIssue audits_issue = AuditsIssue::CreateContentSecurityPolicyIssue(
+       *violation_data, header_type == ContentSecurityPolicyType::kReport,
+       violation_type, context_frame, element, source_location, issue_id);
+ 
+   if (context_frame) {
+-    context_frame->DomWindow()->AddInspectorIssue(std::move(audits_issue));
++    LocalDOMWindow* issue_window = context_frame->DomWindow();
++    issue_window->AddInspectorIssue(std::move(audits_issue));
++    if (braid_handoff && effective_type == CSPDirectiveName::FrameAncestors)
++      braid_handoff->NoDomIssueReturned(issue_window);
+   } else if (delegate_) {
+     delegate_->AddInspectorIssue(std::move(audits_issue));
+   }
+diff --git a/third_party/blink/renderer/core/frame/csp/content_security_policy.h b/third_party/blink/renderer/core/frame/csp/content_security_policy.h
+index 022dc74061a32a259c29e1cfe347a1368ea61d4c..78b5896a9e3198abb56ee8598010499e67573222 100644
+--- a/third_party/blink/renderer/core/frame/csp/content_security_policy.h
++++ b/third_party/blink/renderer/core/frame/csp/content_security_policy.h
+@@ -61,6 +61,7 @@
+ namespace blink {
+ 
+ class AuditsIssue;
++class BraidProducerHandoff;
+ class ConsoleMessage;
+ class DOMWrapperWorld;
+ class Element;
+@@ -385,7 +386,8 @@ class CORE_EXPORT ContentSecurityPolicy final
+       const String& source_prefix = g_empty_string,
+       std::optional<base::UnguessableToken> issue_id = std::nullopt,
+       std::optional<String> eval_hash = std::nullopt,
+-      std::optional<String> url_hash = std::nullopt);
++      std::optional<String> url_hash = std::nullopt,
++      BraidProducerHandoff* braid_handoff = nullptr);
+ 
+   // Strip a URL to make it safe to report it.
+   static String StripURLForUseInReport(const SecurityOrigin* security_origin,
+diff --git a/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.cc b/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.cc
+index 17c64a3797cffcb395730e2d223a1bcbc85aedda..810c516b5b06678080256e4061e50ab99f5ad306 100644
+--- a/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.cc
++++ b/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.cc
+@@ -4,8 +4,30 @@
+ 
+ #include "third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h"
+ 
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
++
+ namespace blink {
+ 
++CSPViolationReportBody::CSPViolationReportBody(
++    const SecurityPolicyViolationEventInit& violation_data)
++    : LocationReportBody(violation_data.sourceFile(),
++                         violation_data.lineNumber(),
++                         violation_data.columnNumber()),
++      document_url_(violation_data.documentURI()),
++      referrer_(violation_data.referrer()),
++      blocked_url_(violation_data.blockedURI()),
++      effective_directive_(violation_data.effectiveDirective()),
++      original_policy_(violation_data.originalPolicy()),
++      sample_(violation_data.sample()),
++      disposition_(violation_data.disposition()),
++      status_code_(violation_data.statusCode()),
++      url_hash_(violation_data.hasUrlHash() ? violation_data.urlHash()
++                                            : String()),
++      eval_hash_(violation_data.hasEvalHash() ? violation_data.evalHash()
++                                              : String()) {
++  BraidProducerHandoff::ReportBodyCreated(violation_data, *this);
++}
++
+ void CSPViolationReportBody::BuildJSONValue(V8ObjectBuilder& builder) const {
+   LocationReportBody::BuildJSONValue(builder);
+   builder.AddString("documentURL", documentURL());
+diff --git a/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h b/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h
+index 1f83da3ed831a50bfbda704160d3714540b1c4c2..73708c5498e9995e0a99af0a1ca0ad2cf7db76af 100644
+--- a/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h
++++ b/third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h
+@@ -19,22 +19,7 @@ class CORE_EXPORT CSPViolationReportBody : public LocationReportBody {
+ 
+  public:
+   explicit CSPViolationReportBody(
+-      const SecurityPolicyViolationEventInit& violation_data)
+-      : LocationReportBody(violation_data.sourceFile(),
+-                           violation_data.lineNumber(),
+-                           violation_data.columnNumber()),
+-        document_url_(violation_data.documentURI()),
+-        referrer_(violation_data.referrer()),
+-        blocked_url_(violation_data.blockedURI()),
+-        effective_directive_(violation_data.effectiveDirective()),
+-        original_policy_(violation_data.originalPolicy()),
+-        sample_(violation_data.sample()),
+-        disposition_(violation_data.disposition()),
+-        status_code_(violation_data.statusCode()),
+-        url_hash_(violation_data.hasUrlHash() ? violation_data.urlHash()
+-                                              : String()),
+-        eval_hash_(violation_data.hasEvalHash() ? violation_data.evalHash()
+-                                                : String()) {}
++      const SecurityPolicyViolationEventInit& violation_data);
+ 
+   ~CSPViolationReportBody() override = default;
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+index e42771a3443c970b079ffd8d8281c6e3401d165c..6d689204ef6263d7ccaf9f5f23302615a0246ed1 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+@@ -45,6 +45,7 @@
+ #include "third_party/blink/renderer/core/editing/frame_selection.h"
+ #include "third_party/blink/renderer/core/editing/surrounding_text.h"
+ #include "third_party/blink/renderer/core/exported/web_plugin_container_impl.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/frame_console.h"
+ #include "third_party/blink/renderer/core/frame/intervention.h"
+@@ -785,7 +786,10 @@ void LocalFrameMojoHandler::AdvanceFocusForIME(
+ }
+ 
+ void LocalFrameMojoHandler::ReportContentSecurityPolicyViolation(
+-    network::mojom::blink::CSPViolationPtr violation) {
++    network::mojom::blink::CSPViolationPtr violation,
++    mojom::blink::BraidCspHandoffPtr handoff) {
++  BraidProducerHandoff::Scope suspend(nullptr, nullptr);
++  BraidProducerHandoff receipt(*frame_, handoff.get());
+   auto* source_location = MakeGarbageCollected<SourceLocation>(
+       violation->source_location->url, String(),
+       violation->source_location->line, violation->source_location->column,
+@@ -808,7 +812,8 @@ void LocalFrameMojoHandler::ReportContentSecurityPolicyViolation(
+       violation->blocked_url, violation->report_endpoints,
+       violation->use_reporting_api, violation->header, violation->type,
+       ContentSecurityPolicyViolationType::kURLViolation, source_location,
+-      context_frame, nullptr /* Element */);
++      context_frame, nullptr /* Element */, g_empty_string, g_empty_string,
++      std::nullopt, std::nullopt, std::nullopt, &receipt);
+ }
+ 
+ void LocalFrameMojoHandler::DidUpdateFramePolicy(
+diff --git a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
+index 807ce3edf0faca2e0ff5482aa67400c74e70228c..1f7b7cda81189be644015a845410cf0c80dcea33 100644
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.h
+@@ -138,7 +138,8 @@ class LocalFrameMojoHandler
+       const std::optional<RemoteFrameToken>& source_frame_token) final;
+   void AdvanceFocusForIME(mojom::blink::FocusType focus_type) final;
+   void ReportContentSecurityPolicyViolation(
+-      network::mojom::blink::CSPViolationPtr csp_violation) final;
++      network::mojom::blink::CSPViolationPtr csp_violation,
++      mojom::blink::BraidCspHandoffPtr handoff) final;
+   // Updates the snapshot policy attributes (sandbox flags and permissions
+   // policy container policy) in the frame's FrameOwner. This is used when this
+   // frame's parent is in another process and it dynamically updates this
+diff --git a/third_party/blink/renderer/core/frame/reporting_context.cc b/third_party/blink/renderer/core/frame/reporting_context.cc
+index d5ee3f909ebc524034279305ee67c78893d19d0b..ffe54ddaf6f1ebd61acb03ca6c3ec430a69cdd72 100644
+--- a/third_party/blink/renderer/core/frame/reporting_context.cc
++++ b/third_party/blink/renderer/core/frame/reporting_context.cc
+@@ -10,6 +10,7 @@
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/connection_allowlist_violation_report_body.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
+ #include "third_party/blink/renderer/core/frame/csp/csp_hash_report_body.h"
+ #include "third_party/blink/renderer/core/frame/csp/csp_violation_report_body.h"
+ #include "third_party/blink/renderer/core/frame/deprecation/deprecation_report_body.h"
+@@ -89,6 +90,10 @@ void ReportingContext::QueueReport(Report* report,
+   CountReport(report);
+ 
+   NotifyInternal(report);
++  if (report->type() == ReportType::kCSPViolation) {
++    BraidProducerHandoff::ReportBuffered(execution_context_.Get(),
++                                         report->body());
++  }
+ 
+   // Send the report via the Reporting API.
+   for (auto& endpoint : endpoints)
+@@ -115,6 +120,12 @@ void ReportingContext::UnregisterObserver(blink::ReportingObserver* observer) {
+ }
+ 
+ void ReportingContext::Notify(mojom::blink::ReportPtr report) {
++  // This generic incoming Mojo report has no browser handoff reservation.
++  if (report->type == ReportType::kCSPViolation ||
++      report->type == ReportType::kCSPHash) {
++    BraidProducerHandoff::RefuseUntrackedHandoff(execution_context_.Get(),
++                                                 "unreserved-csp-report");
++  }
+   ReportBody* body = report->body
+                          ? MakeGarbageCollected<DictionaryValueReportBody>(
+                                std::move(report->body))
+@@ -204,6 +215,8 @@ void ReportingContext::SendToReportingAPI(Report* report,
+   if (type == ReportType::kCSPHash) {
+     const CSPHashReportBody* body =
+         static_cast<CSPHashReportBody*>(report->body());
++    BraidProducerHandoff::RefuseUntrackedHandoff(execution_context_.Get(),
++                                                 "csp-hash-report-ipc");
+     GetReportingService()->QueueCSPHashReport(
+         url, endpoint, body->subresourceURL(), body->hash(), body->type(),
+         body->destination());
+@@ -226,6 +239,8 @@ void ReportingContext::SendToReportingAPI(Report* report,
+     // Send the CSP violation report.
+     const CSPViolationReportBody* body =
+         static_cast<CSPViolationReportBody*>(report->body());
++    BraidProducerHandoff::RefuseUntrackedHandoff(execution_context_.Get(),
++                                                 "csp-violation-report-ipc");
+     GetReportingService()->QueueCspViolationReport(
+         url, endpoint, body->documentURL() ? body->documentURL() : "",
+         body->referrer(), body->blockedURL(),
+diff --git a/third_party/blink/renderer/core/loader/ping_loader.cc b/third_party/blink/renderer/core/loader/ping_loader.cc
+index baacf84ba9db4201662168836237291d18e3049a..f58cc4ed70f56b46d76d94c64db4735a3d434017 100644
+--- a/third_party/blink/renderer/core/loader/ping_loader.cc
++++ b/third_party/blink/renderer/core/loader/ping_loader.cc
+@@ -36,6 +36,7 @@
+ #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom-blink.h"
+ #include "third_party/blink/public/platform/web_url_request.h"
+ #include "third_party/blink/renderer/core/fileapi/file.h"
++#include "third_party/blink/renderer/core/frame/csp/braid_producer_handoff.h"
+ #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+@@ -155,6 +156,8 @@ void PingLoader::SendViolationReport(ExecutionContext* execution_context,
+                                      const KURL& report_url,
+                                      scoped_refptr<EncodedFormData> report,
+                                      bool is_frame_ancestors_violation) {
++  BraidProducerHandoff::RefuseUntrackedHandoff(execution_context,
++                                               "csp-report-uri-fetch");
+   ResourceRequest request(report_url);
+   request.SetHttpMethod(http_names::kPOST);
+   request.SetHTTPContentType(AtomicString("application/csp-report"));

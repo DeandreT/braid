@@ -65,7 +65,16 @@ internal sealed class EntraProtocolCrypto : IDisposable
             request.CertificateExtensions.Add(names.Build());
         }
         using var publicLeaf = request.Create(Root, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(2), RandomNumberGenerator.GetBytes(16));
-        return publicLeaf.CopyWithPrivateKey(key);
+        var leaf = publicLeaf.CopyWithPrivateKey(key);
+        if (!OperatingSystem.IsWindows() || client) return leaf;
+        // SChannel needs a named key for a TLS server. A transient PKCS#12 import
+        // owns that key until disposal; nothing is added to a certificate store.
+        using (leaf)
+        {
+            var pfx = leaf.Export(X509ContentType.Pkcs12);
+            try { return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.UserKeySet); }
+            finally { CryptographicOperations.ZeroMemory(pfx); }
+        }
     }
 
     internal object Jwks(EntraProtocolKeyCase scope, bool publishSecond, bool onlySecond)

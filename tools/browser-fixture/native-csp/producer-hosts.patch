@@ -1,0 +1,1457 @@
+diff --git a/content/browser/browser_context.cc b/content/browser/browser_context.cc
+index 56abcbd..0415e29 100644
+--- a/content/browser/browser_context.cc
++++ b/content/browser/browser_context.cc
+@@ -36,6 +36,7 @@
+ #include "content/browser/browser_context_impl.h"
+ #include "content/browser/browsing_data/browsing_data_remover_impl.h"
+ #include "content/browser/child_process_host_impl.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/preloading/prefetch/prefetch_request.h"
+ #include "content/browser/preloading/prefetch/prefetch_service.h"
+ #include "content/browser/preloading/prefetch/prefetch_type.h"
+@@ -90,6 +91,11 @@ base::WeakPtr<storage::BlobStorageContext> BlobStorageContextGetterForBrowser(
+ }  // namespace
+ 
+ BrowserContext::BrowserContext() {
++  // The journal keys this lifetime by address only. Neither the embedder
++  // subclass nor even our impl is ready to answer questions about the profile.
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerContextLifetime(this, true);
++  }
+   impl_ = base::WrapUnique(new BrowserContextImpl(this));
+   TRACE_EVENT("shutdown", "BrowserContext::BrowserContext",
+               ChromeTrackEvent::kChromeBrowserContext, *this);
+@@ -107,6 +113,11 @@ BrowserContext::~BrowserContext() {
+                   ChromeTrackEvent::kChromeBrowserContext, *this);
+ 
+   impl_.reset();
++  // Includes destruction of BrowserContextImpl's members. A queued renderer
++  // receipt can still be in transit; this is only the browser owner's end.
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerContextLifetime(this, false);
++  }
+ }
+ 
+ DownloadManager* BrowserContext::GetDownloadManager() {
+diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
+index 7c4cb2c..c6a625b 100644
+--- a/content/browser/browser_context_impl.cc
++++ b/content/browser/browser_context_impl.cc
+@@ -19,6 +19,7 @@
+ #include "content/browser/background_sync/background_sync_scheduler.h"
+ #include "content/browser/browsing_data/browsing_data_remover_impl.h"
+ #include "content/browser/btm/btm_service_impl.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/download/download_manager_impl.h"
+ #include "content/browser/permissions/permission_controller_impl.h"
+ #include "content/browser/preloading/prefetch/prefetch_service.h"
+@@ -118,6 +119,10 @@ BrowserContextImpl::BrowserContextImpl(BrowserContext* self) : self_(self) {
+ 
+ BrowserContextImpl::~BrowserContextImpl() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
++  if (protocol::BraidProducerEnabled() &&
++      (!will_be_destroyed_soon_ || storage_partition_map_)) {
++    protocol::BraidProducerRefuse(self_, "context-shutdown-incomplete");
++  }
+   DCHECK(!storage_partition_map_)
+       << "StoragePartitionMap is not shut down properly";
+ 
+@@ -140,6 +145,9 @@ BrowserContextImpl::~BrowserContextImpl() {
+     }
+   }
+   if (!rph_crash_key_value.empty()) {
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(self_, "context-has-render-process");
++    }
+     SCOPED_CRASH_KEY_STRING256("BrowserContext", "dangling_rph",
+                                rph_crash_key_value);
+     DUMP_WILL_BE_NOTREACHED()
+diff --git a/content/browser/browser_interface_binders.cc b/content/browser/browser_interface_binders.cc
+index 0ab46d8..1b6b087 100644
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -6,6 +6,8 @@
+ #include "content/browser/devtools/protocol/braid_receiver.h"
+ 
+ #include <concepts>
++#include <string>
++#include <string_view>
+ 
+ #include "base/check_op.h"
+ #include "base/command_line.h"
+@@ -13,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/supports_user_data.h"
+ #include "base/task/thread_pool.h"
+@@ -33,6 +36,7 @@
+ #include "content/browser/cookie_store/cookie_store_manager.h"
+ #include "content/browser/declarative_performance_observer/declarative_performance_observer.h"
+ #include "content/browser/device_posture/device_posture_provider_impl.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/eye_dropper_chooser_impl.h"
+ #include "content/browser/handwriting/handwriting_recognition_service_factory.h"
+ #include "content/browser/haptics/haptics_service_impl.h"
+@@ -78,6 +82,7 @@
+ #include "content/browser/xr/service/vr_service_impl.h"
+ #include "content/common/features.h"
+ #include "content/common/input/input_injector.mojom.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/device_service.h"
+@@ -864,6 +869,42 @@ void BindRenderFrameHostImpl(RenderFrameHost* host,
+   (RenderFrameHostImpl::From(host)->*Method)(std::move(receiver));
+ }
+ 
++void BindBraidFrameStream(
++    RenderFrameHost* host,
++    mojo::PendingReceiver<blink::mojom::BraidProducerStream> receiver) {
++  auto* frame = RenderFrameHostImpl::From(host);
++  const auto* original = frame->GetBraidProducerBrokerDocument();
++  if (!original) {
++    protocol::BraidProducerRefuse(frame->GetBrowserContext(),
++                                  "frame-broker-original-lost");
++    return;
++  }
++  frame->document_associated_data().MarkBraidStreamRequested();
++  protocol::BindBraidProducerStream(frame->GetBrowserContext(), "frame",
++                                    original->ToString(), std::move(receiver));
++}
++
++// These worker brokers belong to one host from construction to destruction.
++// Capture its token and original context before the broker reaches Blink.
++void AddBraidWorkerStream(mojo::BinderMap* map,
++                          BrowserContext* context,
++                          std::string_view kind,
++                          std::string token) {
++  map->Add<blink::mojom::BraidProducerStream>(base::BindRepeating(
++      [](base::WeakPtr<BrowserContext> owner, std::string_view kind,
++         const std::string& token,
++         mojo::PendingReceiver<blink::mojom::BraidProducerStream> receiver) {
++        if (!owner) {
++          protocol::BraidProducerRefuse(nullptr,
++                                        "worker-original-context-lost");
++          return;
++        }
++        protocol::BindBraidProducerStream(owner.get(), kind, token,
++                                          std::move(receiver));
++      },
++      context->GetWeakPtr(), kind, std::move(token)));
++}
++
+ void BindMidiSessionProvider(
+     RenderFrameHost* host,
+     mojo::PendingReceiver<midi::mojom::MidiSessionProvider> receiver) {
+@@ -911,6 +952,9 @@ void PopulateBinderMapWithContext(
+   map->Add<blink::mojom::BraidReceiver>(base::BindRepeating(&protocol::BindBraidReceiver));
+   map->Add<blink::mojom::BraidDocumentReceipt>(
+       base::BindRepeating(&protocol::BindBraidDocumentReceipt));
++  if (protocol::BraidProducerEnabled()) {
++    map->Add<blink::mojom::BraidProducerStream>(&BindBraidFrameStream);
++  }
+   // Register empty binders for interfaces not bound by content but requested
+   // by blink.
+   // This avoids renderer kills when no binder is found in the absence of the
+@@ -1533,6 +1577,10 @@ const url::Origin& GetContextForHost(DedicatedWorkerHost* host) {
+ 
+ void PopulateDedicatedWorkerBinders(DedicatedWorkerHost* host,
+                                     mojo::BinderMap* map) {
++  if (protocol::BraidProducerEnabled()) {
++    AddBraidWorkerStream(map, host->GetProcessHost()->GetBrowserContext(),
++                         "dedicated", host->GetToken().ToString());
++  }
+   // Do nothing for interfaces that the renderer might request, but doesn't
+   // always expect to be bound.
+   map->Add<blink::mojom::FeatureObserver>(base::DoNothing());
+@@ -1701,6 +1749,10 @@ url::Origin GetContextForHost(SharedWorkerHost* host) {
+ }
+ 
+ void PopulateSharedWorkerBinders(SharedWorkerHost* host, mojo::BinderMap* map) {
++  if (protocol::BraidProducerEnabled()) {
++    AddBraidWorkerStream(map, host->GetProcessHost()->GetBrowserContext(),
++                         "shared", host->token().ToString());
++  }
+   // Do nothing for interfaces that the renderer might request, but doesn't
+   // always expect to be bound.
+   map->Add<blink::mojom::FeatureObserver>(base::DoNothing());
+@@ -1847,6 +1899,12 @@ ServiceWorkerVersionInfo GetContextForHost(ServiceWorkerHost* host) {
+ void PopulateServiceWorkerBinders(ServiceWorkerHost* host,
+                                   mojo::BinderMap* map) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
++  if (protocol::BraidProducerEnabled()) {
++    // ServiceWorkerHost captures its context after constructing this broker.
++    // Resolve it on dispatch against that start's host.
++    map->Add<blink::mojom::BraidProducerStream>(base::BindRepeating(
++        &ServiceWorkerHost::BindBraidProducer, base::Unretained(host)));
++  }
+ 
+   // Do nothing for interfaces that the renderer might request, but doesn't
+   // always expect to be bound.
+diff --git a/content/browser/renderer_host/document_associated_data.cc b/content/browser/renderer_host/document_associated_data.cc
+index 9e34d06..3a8072a 100644
+--- a/content/browser/renderer_host/document_associated_data.cc
++++ b/content/browser/renderer_host/document_associated_data.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "content/browser/renderer_host/document_associated_data.h"
+ 
++#include <string>
+ #include <utility>
+ #include "content/browser/devtools/protocol/braid_inventory.h"
+ 
+@@ -14,6 +15,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/no_destructor.h"
+ #include "base/not_fatal_until.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/navigation_or_document_handle.h"
+ #include "content/browser/renderer_host/frame_tree.h"
+ #include "content/browser/renderer_host/page_factory.h"
+@@ -54,6 +56,26 @@ DocumentAssociatedData::DocumentAssociatedData(
+       weak_factory_(&document) {
+   auto [_, inserted] = GetDocumentTokenMap().insert({token_, &document});
+   CHECK(inserted);
++  if (protocol::BraidProducerEnabled()) {
++    BrowserContext* context = document.GetBrowserContext();
++    std::string parent_token;
++    // The child RFH can still be under construction. Its structural parent
++    // is already set; never read the child's half-constructed document data.
++    if (auto* parent = document.GetParent()) {
++      using State = RenderFrameHostImpl::LifecycleStateImpl;
++      if (parent->GetBrowserContext() == context &&
++          !parent->HasPendingCommitForCrossDocumentNavigation() &&
++          !parent->IsPendingDeletion() &&
++          parent->lifecycle_state() != State::kSpeculative &&
++          parent->lifecycle_state() != State::kPendingCommit) {
++        parent_token = parent->GetDocumentToken().ToString();
++      } else {
++        protocol::BraidProducerRefuse(context, "frame-parent-unavailable");
++      }
++    }
++    protocol::BraidProducerHostBirth(context, "frame", token_.ToString(),
++                                     parent_token);
++  }
+   protocol::BraidDocumentTransition(document, token_, true);
+ 
+   // Only create page object for the main document as the PageImpl is 1:1 with
+@@ -106,6 +128,16 @@ DocumentAssociatedData::~DocumentAssociatedData() {
+   // to look up RenderFrameHosts by DocumentToken.
+   protocol::BraidDocumentTransition(*GetWeakPtr(), token_, false);
+   CHECK_EQ(1u, GetDocumentTokenMap().erase(token_));
++  if (protocol::BraidProducerEnabled()) {
++    auto* context = GetWeakPtr()->GetBrowserContext();
++    protocol::BraidProducerHostDeath(context, "frame", token_.ToString());
++    if (!braid_stream_requested_) {
++      // A speculative or initial empty document may never acquire a renderer.
++      // Its browser-side destruction cannot acknowledge renderer retirement.
++      protocol::BraidProducerRefuse(context,
++                                    "frame-original-stream-never-bound");
++    }
++  }
+ }
+ 
+ void DocumentAssociatedData::set_navigation_or_document_handle(
+diff --git a/content/browser/renderer_host/document_associated_data.h b/content/browser/renderer_host/document_associated_data.h
+index 74a005a..cdda6bb 100644
+--- a/content/browser/renderer_host/document_associated_data.h
++++ b/content/browser/renderer_host/document_associated_data.h
+@@ -62,6 +62,7 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
+   // speculative RenderFrameHost that has not yet committed, the renderer side
+   // will not have a document with a matching token!
+   const blink::DocumentToken& token() const { return token_; }
++  void MarkBraidStreamRequested() { braid_stream_requested_ = true; }
+ 
+   // The Page object associated with the main document. It is nullptr for
+   // subframes.
+@@ -247,6 +248,7 @@ class CONTENT_EXPORT DocumentAssociatedData : public base::SupportsUserData {
+ 
+  private:
+   const blink::DocumentToken token_;
++  bool braid_stream_requested_ = false;
+   std::unique_ptr<PageImpl> owned_page_;
+   bool dom_content_loaded_ = false;
+   bool is_discarded_ = false;
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index a753132..4d5f30c 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -91,6 +91,7 @@
+ #include "content/browser/data_url_loader_factory.h"
+ #include "content/browser/declarative_performance_observer/declarative_performance_observer.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
+ #include "content/browser/dom_storage/session_storage_namespace_handle_impl.h"
+ #include "content/browser/feature_observer.h"
+@@ -5264,10 +5265,18 @@ void RenderFrameHostImpl::OnCreateChildFrame(
+   CHECK(associated_interface_provider_receiver.is_valid());
+   CHECK(devtools_frame_token);
+ 
++  base::WeakPtr<BrowserContext> braid_context;
++  if (protocol::BraidProducerEnabled()) {
++    braid_context = GetBrowserContext()->GetWeakPtr();
++  }
+   // The RenderFrame corresponding to this host sent an IPC message to create a
+   // child, but by the time we get here, it's possible for its process to have
+   // disconnected (maybe due to browser shutdown). Ignore such messages.
+   if (!is_render_frame_created()) {
++    if (braid_context) {
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "child-frame-registration-lost");
++    }
+     return;
+   }
+ 
+@@ -5279,6 +5288,10 @@ void RenderFrameHostImpl::OnCreateChildFrame(
+     // RenderFrameHost to become inactive. Ignore such messages.
+     if (IsInactiveAndDisallowActivation(
+             DisallowActivationReasonId::kCreateChildFrame)) {
++      if (braid_context) {
++        protocol::BraidProducerRefuse(braid_context.get(),
++                                      "child-frame-registration-late");
++      }
+       return;
+     }
+   }
+@@ -5290,6 +5303,10 @@ void RenderFrameHostImpl::OnCreateChildFrame(
+   // renderer processed the corresponding Unload IPC, so just drop it. See
+   // https://crbug.com/518078552.
+   if (inner_tree_main_frame_tree_node_id_) {
++    if (braid_context) {
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "child-frame-registration-replaced");
++    }
+     return;
+   }
+ 
+@@ -10248,6 +10265,19 @@ void RenderFrameHostImpl::SetCloseListener(
+ 
+ void RenderFrameHostImpl::BindBrowserInterfaceBrokerReceiver(
+     mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker> receiver) {
++  scoped_refptr<BraidBrokerDocument> original;
++  if (protocol::BraidProducerEnabled()) {
++    // The browser supplies this token with the initial frame or popup.
++    original = base::MakeRefCounted<BraidBrokerDocument>();
++    original->data = document_associated_data_->token();
++  }
++  BindBrowserInterfaceBrokerReceiverImpl(std::move(receiver),
++                                         std::move(original));
++}
++
++void RenderFrameHostImpl::BindBrowserInterfaceBrokerReceiverImpl(
++    mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker> receiver,
++    scoped_refptr<BraidBrokerDocument> braid_document) {
+   // TODO(crbug.com/458719426): Move this call to SetUpMojoConnection.
+   if (base::FeatureList::IsEnabled(features::kLazyBrowserInterfaceBroker) &&
+       !broker_holder_) {
+@@ -10273,11 +10303,28 @@ void RenderFrameHostImpl::BindBrowserInterfaceBrokerReceiver(
+     mojo_binder_policy_applier_->DropDeferredBinders();
+   }
+ 
++  broker_holder_->braid_document = std::move(braid_document);
+   broker_holder_->broker_receiver().Bind(std::move(receiver));
+   broker_holder_->broker_receiver().SetFilter(
+       std::make_unique<internal::ActiveUrlMessageFilter>(this));
+ }
+ 
++const blink::DocumentToken*
++RenderFrameHostImpl::GetBraidProducerBrokerDocument() {
++  if (!broker_holder_ || !broker_holder_->broker_receiver().is_bound() ||
++      !broker_holder_->braid_document || !document_associated_data_ ||
++      !is_render_frame_created() ||
++      HasPendingCommitForCrossDocumentNavigation() ||
++      (lifecycle_state() != LifecycleStateImpl::kActive &&
++       lifecycle_state() != LifecycleStateImpl::kPrerendering)) {
++    return nullptr;
++  }
++  const auto& original = broker_holder_->braid_document->data;
++  return original && *original == document_associated_data_->token()
++             ? &*original
++             : nullptr;
++}
++
+ bool RenderFrameHostImpl::ResetBrowserInterfaceBrokerReceiverForTesting() {
+   if (!broker_holder_) {
+     return true;
+@@ -17515,6 +17562,16 @@ void RenderFrameHostImpl::DidCommitNavigation(
+   TRACE_EVENT("navigation", "RenderFrameHostImpl::DidCommitNavigation",
+               ChromeTrackEvent::kRenderFrameHost, this, "params", params);
+ 
++  base::WeakPtr<BrowserContext> braid_context;
++  if (protocol::BraidProducerEnabled()) {
++    braid_context = GetBrowserContext()->GetWeakPtr();
++    // Invalidate the old connection before any commit observer can reenter
++    // the event loop. Already bound producer streams retain their own token.
++    if (broker_holder_) {
++      broker_holder_->braid_document.reset();
++    }
++  }
++
+ #if BUILDFLAG(IS_ANDROID)
+   // Batch service binding updates for renderer processes of the page going to
+   // be hidden and/or going to BFCache.
+@@ -17530,6 +17587,10 @@ void RenderFrameHostImpl::DidCommitNavigation(
+   // kInBackForwardCache state. Trigger a renderer kill if we receive an
+   // unexpected DidCommit message.
+   if (IsInBackForwardCache()) {
++    if (braid_context) {
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "frame-commit-in-cache");
++    }
+     if (render_view_host()->DidReceiveBackForwardCacheAck()) {
+       bad_message::ReceivedBadMessage(
+           GetProcess(), bad_message::RFH_DID_COMMIT_NAVIGATION_WHILE_BFCACHED);
+@@ -17549,6 +17610,10 @@ void RenderFrameHostImpl::DidCommitNavigation(
+ #if !BUILDFLAG(IS_ANDROID)
+   if (base::FeatureList::IsEnabled(kCheckDocumentSequenceNumber)) {
+     if (params->document_sequence_number == -1) {
++      if (braid_context) {
++        protocol::BraidProducerRefuse(braid_context.get(),
++                                      "frame-commit-invalid");
++      }
+       bad_message::ReceivedBadMessage(
+           GetProcess(), bad_message::RFH_INVALID_DOCUMENT_SEQUENCE_NUMBER);
+       return;
+@@ -17565,6 +17630,10 @@ void RenderFrameHostImpl::DidCommitNavigation(
+     committing_navigation_request->IgnoreCommitInterfaceDisconnection();
+     if (!MaybeInterceptCommitCallback(committing_navigation_request, &params,
+                                       &interface_params)) {
++      if (braid_context) {
++        protocol::BraidProducerRefuse(braid_context.get(),
++                                      "frame-commit-intercepted");
++      }
+       return;
+     }
+ 
+@@ -17620,6 +17689,10 @@ void RenderFrameHostImpl::DidCommitNavigation(
+   // commits that happen while the current tab is being closed - see
+   // https://crbug.com/805705.
+   if (IsPendingDeletion()) {
++    if (braid_context) {
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "frame-commit-after-deletion");
++    }
+     if (request) {
+       request->set_navigation_discard_reason(
+           NavigationDiscardReason::kInternalCancellation);
+@@ -17629,12 +17702,27 @@ void RenderFrameHostImpl::DidCommitNavigation(
+     return;
+   }
+ 
++  scoped_refptr<BraidBrokerDocument> braid_connection;
++  std::optional<blink::DocumentToken> braid_commit_token;
+   if (interface_params) {
+     if (broker_holder_) {
+       broker_holder_->broker_receiver().reset();
+     }
+-    BindBrowserInterfaceBrokerReceiver(
+-        std::move(interface_params->browser_interface_broker_receiver));
++    if (braid_context) {
++      if (request && request->IsWaitingToCommit() &&
++          !request->IsSameDocument() && !request->IsPageActivation()) {
++        // A nested message loop may run during commit. Until validation and
++        // document installation succeed, this new receiver has no owner.
++        braid_connection = base::MakeRefCounted<BraidBrokerDocument>();
++        braid_commit_token = request->GetDocumentToken();
++      } else {
++        protocol::BraidProducerRefuse(braid_context.get(),
++                                      "frame-broker-commit-unowned");
++      }
++    }
++    BindBrowserInterfaceBrokerReceiverImpl(
++        std::move(interface_params->browser_interface_broker_receiver),
++        braid_connection);
+   } else {
+     // If the frame is no longer on the initial empty document, and this is not
+     // a same-document navigation, then both the active document as well as the
+@@ -17645,6 +17733,10 @@ void RenderFrameHostImpl::DidCommitNavigation(
+     // hence possibly from a different security origin, will no longer be
+     // dispatched.
+     if (!frame_tree_node_->is_on_initial_empty_document()) {
++      if (braid_context) {
++        protocol::BraidProducerRefuse(braid_context.get(),
++                                      "frame-broker-missing");
++      }
+       if (broker_holder_) {
+         broker_holder_->broker_receiver().reset();
+       }
+@@ -17662,13 +17754,28 @@ void RenderFrameHostImpl::DidCommitNavigation(
+     // is allowed to, and will re-use the existing BrowserInterfaceBroker
+     // connection if the new document is same-origin with the initial empty
+     // document, and therefore the global object is not replaced.
++    if (braid_context) {
++      // Includes the synchronous about:blank commit with no NavigationRequest:
++      // Blink can install another Document with the same native token.
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "frame-broker-cross-document-reuse");
++    }
+   }
+ 
+   if (!DidCommitNavigationInternal(std::move(request), std::move(params),
+                                    /*same_document_params=*/nullptr,
+                                    did_commit_ipc_received_time)) {
++    if (braid_context) {
++      protocol::BraidProducerRefuse(braid_context.get(),
++                                    "frame-broker-commit-failed");
++    }
+     return;
+   }
++  if (braid_connection) {
++    // This never retargets a replacement broker, even if the RFH was rebound
++    // or destroyed in DidCommitNavigationInternal's nested message loop.
++    braid_connection->data = braid_commit_token;
++  }
+ 
+   // NOTE: Navigation metrics assume that not much work is done between
+   // DidCommitNavigationInternal() and the end of this function. Avoid adding
+@@ -17922,6 +18029,10 @@ void RenderFrameHostImpl::PostMessageEvent(
+   // prevent this information from leaking between renderers.
+   message.task_state_id = std::nullopt;
+ 
++  // An embedder or a foreign renderer may never have opened a sender stream.
++  // This ordinary forwarding point can veto, but cannot supply its receipt.
++  protocol::BraidProducerRefuse(GetBrowserContext(),
++                                "untracked-window-message");
+   GetAssociatedLocalFrame()->PostMessageEvent(
+       source_token,
+       source_origin ? std::make_optional(*source_origin) : std::nullopt,
+diff --git a/content/browser/renderer_host/render_frame_host_impl.h b/content/browser/renderer_host/render_frame_host_impl.h
+index 4b12a1b..5d0e1d3 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -32,6 +32,7 @@
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
++#include "base/memory/ref_counted.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/memory_coordinator/memory_consumer.h"
+@@ -1720,6 +1721,9 @@ class CONTENT_EXPORT RenderFrameHostImpl
+   // client end to the renderer process.
+   void BindBrowserInterfaceBrokerReceiver(
+       mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker>);
++  // The document assigned to this receiver by the browser, while the same
++  // document is still registered here. Never retarget an old request on reuse.
++  const blink::DocumentToken* GetBraidProducerBrokerDocument();
+   bool ResetBrowserInterfaceBrokerReceiverForTesting();
+ 
+   // Expose Mojo receivers to tests for use with
+@@ -3430,6 +3434,13 @@ class CONTENT_EXPORT RenderFrameHostImpl
+   class SubresourceLoaderFactoriesConfig;
+ 
+   void CreateBrokerHolder();
++  // A new receiver has its own slot; a reentrant commit cannot publish its
++  // document into a later receiver. Only allocated when the fixture is on.
++  using BraidBrokerDocument =
++      base::RefCountedData<std::optional<blink::DocumentToken>>;
++  void BindBrowserInterfaceBrokerReceiverImpl(
++      mojo::PendingReceiver<blink::mojom::BrowserInterfaceBroker> receiver,
++      scoped_refptr<BraidBrokerDocument> braid_document);
+ 
+   FrameTreeNode* FindAndVerifyChildInternal(
+       RenderFrameHostOrProxy child_frame_or_proxy,
+@@ -5416,6 +5427,8 @@ class CONTENT_EXPORT RenderFrameHostImpl
+       return broker_receiver_;
+     }
+ 
++    scoped_refptr<BraidBrokerDocument> braid_document;
++
+    private:
+     // BrowserInterfaceBroker implementation through which this
+     // RenderFrameHostImpl exposes document-scoped Mojo services to the
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index d8a53ce..5680471 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -100,6 +100,7 @@
+ #include "content/browser/code_cache/generated_code_cache_context.h"
+ #include "content/browser/compositor/surface_utils.h"
+ #include "content/browser/cpu_performance/cpu_performance.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/field_trial_recorder.h"
+ #include "content/browser/field_trial_synchronizer.h"
+ #include "content/browser/file_system/file_system_manager_impl.h"
+@@ -3895,6 +3896,7 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+   // Propagate the following switches to the renderer command line (along
+   // with any associated values) if present in the browser command line.
+   static const char* const kSwitchNames[] = {
++      "braid-csp-producer-journal",
+       switches::kDisableInProcessStackTraces,
+       sandbox::policy::switches::kDisableLandlockSandbox,
+       sandbox::policy::switches::kDisableSeccompFilterSandbox,
+@@ -5731,6 +5733,10 @@ ChildProcessTerminationInfo RenderProcessHostImpl::GetChildTerminationInfo(
+ void RenderProcessHostImpl::ProcessDied(
+     const ChildProcessTerminationInfo& termination_info) {
+   TRACE_EVENT0("content", "RenderProcessHostImpl::ProcessDied");
++  if (protocol::BraidProducerEnabled() &&
++      termination_info.status != base::TERMINATION_STATUS_NORMAL_TERMINATION) {
++    protocol::BraidProducerRefuse(GetBrowserContext(), "renderer-process-lost");
++  }
+   // Our child process has died.  If we didn't expect it, it's a crash.
+   // In any case, we need to let everyone know it's gone.
+   // The OnChannelError notification can fire multiple times due to nested
+diff --git a/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc b/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
+index 203eded..7081c6d 100644
+--- a/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
++++ b/content/browser/renderer_host/render_process_host_impl_receiver_bindings.cc
+@@ -16,6 +16,7 @@
+ #include "content/browser/blob_storage/blob_registry_wrapper.h"
+ #include "content/browser/blob_storage/chrome_blob_storage_context.h"
+ #include "content/browser/compositor/surface_utils.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/field_trial_recorder.h"
+ #include "content/browser/file_system/file_system_manager_impl.h"
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+@@ -45,6 +46,7 @@
+ #include "services/metrics/ukm_recorder_factory_impl.h"
+ #include "services/network/public/cpp/network_service_buildflags.h"
+ #include "services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom.h"
+ #include "third_party/blink/public/mojom/plugins/plugin_registry.mojom.h"
+ #include "third_party/blink/public/public_buildflags.h"
+ 
+@@ -127,6 +129,18 @@ void RenderProcessHostImpl::OnBindHostReceiver(
+ void RenderProcessHostImpl::RegisterMojoInterfaces() {
+   auto registry = std::make_unique<service_manager::BinderRegistry>();
+ 
++  if (protocol::BraidProducerEnabled()) {
++    // An ownerless worklet's process-level request is itself the veto. Post
++    // directly to UI so renderer cleanup cannot cancel it. Drop the receiver
++    // without waiting for Open or assigning a document or worker token.
++    registry->AddInterface(
++        base::BindRepeating(
++            [](mojo::PendingReceiver<blink::mojom::BraidProducerStream>) {
++              protocol::BraidProducerRefuse(nullptr, "untracked-worklet");
++            }),
++        GetUIThreadTaskRunner({}));
++  }
++
+   registry->AddInterface(base::BindRepeating(
+       [](int rph_id, scoped_refptr<RenderWidgetHelper> helper,
+          mojo::PendingReceiver<mojom::RenderMessageFilter> receiver) {
+diff --git a/content/browser/service_worker/embedded_worker_instance.cc b/content/browser/service_worker/embedded_worker_instance.cc
+index 26a26a0..400c17e 100644
+--- a/content/browser/service_worker/embedded_worker_instance.cc
++++ b/content/browser/service_worker/embedded_worker_instance.cc
+@@ -19,6 +19,7 @@
+ #include "content/browser/data_url_loader_factory.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
+ #include "content/browser/devtools/network_service_devtools_observer.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/service_worker_devtools_agent_host.h"
+ #include "content/browser/devtools/service_worker_devtools_manager.h"
+ #include "content/browser/hid/hid_service.h"
+@@ -607,6 +608,19 @@ void EmbeddedWorkerInstance::SendStartWorker(
+             blink::mojom::InsecureRequestsPolicy::kDoNotUpgrade);
+   }
+ 
++  if (protocol::BraidProducerEnabled()) {
++    auto* host = owner_version_->worker_host();
++    auto* context = host->braid_browser_context();
++    if (!context || params->service_worker_token != host->token()) {
++      protocol::BraidProducerRefuse(context, "service-launch-original-lost");
++    } else {
++      // This pipe identifies the execution. No initiating producer receipt
++      // accompanies a browser wake, restart or install on this interface.
++      protocol::BraidProducerRefuse(
++          context, params->is_installed ? "service-wake-or-restart-untracked"
++                                        : "service-start-handoff-untracked");
++    }
++  }
+   client_->StartWorker(std::move(params));
+ 
+   starting_phase_ = is_script_streaming ? SCRIPT_STREAMING : SENT_START_WORKER;
+diff --git a/content/browser/service_worker/service_worker_host.cc b/content/browser/service_worker/service_worker_host.cc
+index 883ad2c..87b2a15 100644
+--- a/content/browser/service_worker/service_worker_host.cc
++++ b/content/browser/service_worker/service_worker_host.cc
+@@ -12,6 +12,7 @@
+ #include "content/browser/broadcast_channel/broadcast_channel_service.h"
+ #include "content/browser/buckets/bucket_manager.h"
+ #include "content/browser/code_cache/generated_code_cache_context.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/file_system_access/file_system_access_error.h"
+ #include "content/browser/renderer_host/clipboard_host_impl.h"
+ #include "content/browser/renderer_host/code_cache_host_impl.h"
+@@ -20,6 +21,7 @@
+ #include "content/browser/service_worker/service_worker_consts.h"
+ #include "content/browser/service_worker/service_worker_container_host.h"
+ #include "content/browser/service_worker/service_worker_context_core.h"
++#include "content/browser/service_worker/service_worker_context_wrapper.h"
+ #include "content/browser/service_worker/service_worker_version.h"
+ #include "content/browser/websockets/websocket_connector_impl.h"
+ #include "content/browser/webtransport/web_transport_connector_impl.h"
+@@ -60,6 +62,18 @@ ServiceWorkerHost::ServiceWorkerHost(
+               version_->key())),
+       host_receiver_(container_host_.get(), std::move(host_receiver)) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
++  if (protocol::BraidProducerEnabled()) {
++    auto core = version_->context();
++    auto* owner = core ? core->wrapper()->browser_context() : nullptr;
++    if (owner) {
++      braid_context_ = owner->GetWeakPtr();
++      // A version can restart without a client document. token_ is unique to
++      // this start and is what StartWorkerInternal sends to the new scope.
++      protocol::BraidProducerHostBirth(owner, "service", token_.ToString(), {});
++    } else {
++      protocol::BraidProducerRefuse(nullptr, "service-start-context-lost");
++    }
++  }
+ }
+ 
+ ServiceWorkerHost::~ServiceWorkerHost() {
+@@ -73,6 +87,31 @@ ServiceWorkerHost::~ServiceWorkerHost() {
+   // destroyed while in this destructor (|version_|'s |event_dispatcher_|).
+   // See https://crbug.com/854993.
+   container_host_.reset();
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerHostDeath(braid_context_.get(), "service",
++                                     token_.ToString());
++  }
++}
++
++void ServiceWorkerHost::BindBraidProducer(
++    mojo::PendingReceiver<blink::mojom::BraidProducerStream> receiver) {
++  // A late request can arrive after release of the process. Keep the
++  // original lifetime outstanding and refuse; do not follow a version restart.
++  if (!braid_context_) {
++    protocol::BraidProducerRefuse(nullptr, "service-original-context-lost");
++    return;
++  }
++  auto* process = RenderProcessHost::FromID(worker_process_id_);
++  if (!process || !process->IsInitializedAndNotDead() ||
++      process->GetBrowserContext() != braid_context_.get() ||
++      version_->start_worker_token() != token_ ||
++      (version_->running_status() != blink::EmbeddedWorkerStatus::kStarting &&
++       version_->running_status() != blink::EmbeddedWorkerStatus::kRunning)) {
++    protocol::BraidProducerRefuse(braid_context_.get(), "service-broker-late");
++    return;
++  }
++  protocol::BindBraidProducerStream(braid_context_.get(), "service",
++                                    token_.ToString(), std::move(receiver));
+ }
+ 
+ void ServiceWorkerHost::CompleteStartWorkerPreparation(
+diff --git a/content/browser/service_worker/service_worker_host.h b/content/browser/service_worker/service_worker_host.h
+index deb77af..7a21c0a 100644
+--- a/content/browser/service_worker/service_worker_host.h
++++ b/content/browser/service_worker/service_worker_host.h
+@@ -32,6 +32,7 @@
+ #include "third_party/blink/public/mojom/broadcastchannel/broadcast_channel.mojom.h"
+ #include "third_party/blink/public/mojom/clipboard/clipboard.mojom-forward.h"
+ #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom.h"
++#include "third_party/blink/public/mojom/frame/braid_receiver.mojom-forward.h"
+ #include "third_party/blink/public/mojom/loader/code_cache.mojom.h"
+ #include "third_party/blink/public/mojom/service_worker/service_worker_container.mojom.h"
+ #include "third_party/blink/public/mojom/service_worker/service_worker_container_type.mojom.h"
+@@ -47,6 +48,7 @@
+ 
+ namespace content {
+ 
++class BrowserContext;
+ class ServiceWorkerContainerHostForServiceWorker;
+ class ServiceWorkerContextCore;
+ class ServiceWorkerVersion;
+@@ -73,6 +75,9 @@ class CONTENT_EXPORT ServiceWorkerHost : public BucketContext,
+   ChildProcessId worker_process_id() const { return worker_process_id_; }
+   ServiceWorkerVersion* version() const { return version_; }
+   const blink::ServiceWorkerToken& token() const { return token_; }
++  void BindBraidProducer(
++      mojo::PendingReceiver<blink::mojom::BraidProducerStream> receiver);
++  BrowserContext* braid_browser_context() const { return braid_context_.get(); }
+ 
+   service_manager::InterfaceProvider& remote_interfaces() {
+     return remote_interfaces_;
+@@ -166,6 +171,10 @@ class CONTENT_EXPORT ServiceWorkerHost : public BucketContext,
+   // ServiceWorkerGlobalScope in the renderer process.
+   const blink::ServiceWorkerToken token_;
+ 
++  // The wrapper can clear its BrowserContext and the process can be released
++  // before this host dies. Neither one may supply a replacement identity.
++  base::WeakPtr<BrowserContext> braid_context_;
++
+   // BrowserInterfaceBroker implementation through which this
+   // ServiceWorkerHost exposes worker-scoped Mojo services to the corresponding
+   // service worker in the renderer.
+diff --git a/content/browser/service_worker/service_worker_registry.cc b/content/browser/service_worker/service_worker_registry.cc
+index 60ef2c6..26e6513 100644
+--- a/content/browser/service_worker/service_worker_registry.cc
++++ b/content/browser/service_worker/service_worker_registry.cc
+@@ -25,6 +25,7 @@
+ #include "components/services/storage/public/mojom/storage_policy_update.mojom.h"
+ #include "components/services/storage/service_worker/service_worker_storage.h"
+ #include "components/services/storage/service_worker/service_worker_storage_control_impl.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/service_worker/service_worker_context_core.h"
+ #include "content/browser/service_worker/service_worker_context_wrapper.h"
+ #include "content/browser/service_worker/service_worker_info.h"
+@@ -247,7 +248,12 @@ ServiceWorkerRegistry::ServiceWorkerRegistry(
+           // recreated. Hence we specify a null TimeTicks here.
+           base::TimeTicks()) {}
+ 
+-ServiceWorkerRegistry::~ServiceWorkerRegistry() = default;
++ServiceWorkerRegistry::~ServiceWorkerRegistry() {
++  if (protocol::BraidProducerEnabled() && !registrations_initialized_) {
++    protocol::BraidProducerRefuse(context_->wrapper()->browser_context(),
++                                  "service-registry-initialization-unobserved");
++  }
++}
+ 
+ void ServiceWorkerRegistry::CreateNewRegistration(
+     blink::mojom::ServiceWorkerRegistrationOptions options,
+@@ -1012,6 +1018,12 @@ void ServiceWorkerRegistry::SetRegisteredStorageKeys(
+   TRACE_EVENT("ServiceWorker",
+               "ServiceWorkerRegistry::SetRegisteredStorageKeys");
+   CHECK(!registrations_initialized_);
++  // Existing stored registrations have no creation receipt in this registry
++  // lifetime. A storage key or a persistent version ID is not a worker token.
++  if (protocol::BraidProducerEnabled() && !storage_keys.empty()) {
++    protocol::BraidProducerRefuse(context_->wrapper()->browser_context(),
++                                  "service-registry-existing-registrations");
++  }
+   for (const blink::StorageKey& storage_key : storage_keys) {
+     registered_storage_keys_.insert(storage_key);
+   }
+@@ -1065,6 +1077,10 @@ void ServiceWorkerRegistry::PerformStorageCleanup(base::OnceClosure callback) {
+ }
+ 
+ void ServiceWorkerRegistry::PrepareForDeleteAndStartOver() {
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(context_->wrapper()->browser_context(),
++                                  "service-registry-reset");
++  }
+   should_schedule_delete_and_start_over_ = false;
+   is_storage_disabled_ = true;
+   CreateInvokerAndStartRemoteCall(
+@@ -1223,6 +1239,12 @@ ServiceWorkerRegistry::GetOrCreateRegistration(
+     return registration;
+   }
+ 
++  // Storage can rehydrate a registration after its live object was lost. A
++  // persistent registration ID does not establish original creator custody.
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(context_->wrapper()->browser_context(),
++                                  "service-registration-restored");
++  }
+   blink::mojom::ServiceWorkerRegistrationOptions options(
+       data.scope, data.script_type, data.update_via_cache);
+   registration = ServiceWorkerRegistration::Create(
+@@ -2104,6 +2126,10 @@ void ServiceWorkerRegistry::OnRemoteStorageDisconnected() {
+   // once the cause is identified.
+   CHECK(BrowserThread::CurrentlyOn(BrowserThread::UI));
+ 
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(context_->wrapper()->browser_context(),
++                                  "service-registry-disconnected");
++  }
+   remote_storage_control_.reset();
+   ClearAllInternalCache();
+ 
+diff --git a/content/browser/service_worker/service_worker_version.cc b/content/browser/service_worker/service_worker_version.cc
+index f1305b4..71bfdde 100644
+--- a/content/browser/service_worker/service_worker_version.cc
++++ b/content/browser/service_worker/service_worker_version.cc
+@@ -39,6 +39,7 @@
+ #include "content/browser/back_forward_cache/back_forward_cache_can_store_document_result.h"
+ #include "content/browser/bad_message.h"
+ #include "content/browser/connection_allowlist_utils.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/renderer_host/local_network_access_util.h"
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+ #include "content/browser/service_worker/payment_handler_support.h"
+@@ -546,6 +547,9 @@ void ServiceWorkerVersion::set_has_usb_event_handlers(
+ 
+ void ServiceWorkerVersion::StartWorker(ServiceWorkerMetrics::EventType purpose,
+                                        StatusCallback callback) {
++  // Restores and browser-initiated wakes have no original renderer creator.
++  // Record the veto before startup can return early or reuse a running host.
++  protocol::BraidProducerRefuse(nullptr, "untracked-service-worker-wake");
+   TRACE_EVENT_INSTANT("ServiceWorker",
+                       "ServiceWorkerVersion::StartWorkerRequested", "Script",
+                       script_url_.spec(), "Purpose",
+@@ -738,6 +742,8 @@ int ServiceWorkerVersion::StartRequestWithCustomTimeout(
+     StatusCallback error_callback,
+     const base::TimeDelta& timeout,
+     TimeoutBehavior timeout_behavior) {
++  // A warm event can arrive without constructing another ServiceWorkerHost.
++  protocol::BraidProducerRefuse(nullptr, "untracked-service-worker-event");
+   DCHECK(blink::EmbeddedWorkerStatus::kRunning == running_status() ||
+          blink::EmbeddedWorkerStatus::kStarting == running_status())
+       << "Can only start a request with a running or starting worker.";
+@@ -1719,6 +1725,11 @@ void ServiceWorkerVersion::OnStopped(blink::EmbeddedWorkerStatus old_status) {
+ 
+ void ServiceWorkerVersion::OnDetached(blink::EmbeddedWorkerStatus old_status) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(
++        worker_host_ ? worker_host_->braid_browser_context() : nullptr,
++        "service-worker-detached");
++  }
+   OnStoppedInternal(old_status);
+ }
+ 
+diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
+index b206e6e..024551f 100644
+--- a/content/browser/worker_host/dedicated_worker_host.cc
++++ b/content/browser/worker_host/dedicated_worker_host.cc
+@@ -21,6 +21,7 @@
+ #include "content/browser/code_cache/generated_code_cache_context.h"
+ #include "content/browser/devtools/dedicated_worker_devtools_agent_host.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/worker_devtools_manager.h"
+ #include "content/browser/file_system_access/file_system_access_manager_impl.h"
+ #include "content/browser/loader/content_security_notifier.h"
+@@ -97,7 +98,8 @@ DedicatedWorkerHost::DedicatedWorkerHost(
+     base::WeakPtr<CrossOriginEmbedderPolicyReporter> creator_coep_reporter,
+     const base::UnguessableToken& creator_network_restrictions_id,
+     mojo::PendingReceiver<blink::mojom::DedicatedWorkerHost> host,
+-    net::StorageAccessApiStatus storage_access_api_status)
++    net::StorageAccessApiStatus storage_access_api_status,
++    const std::string& braid_parent)
+     : service_(service),
+       token_(token),
+       worker_process_host_(worker_process_host),
+@@ -135,7 +137,7 @@ DedicatedWorkerHost::DedicatedWorkerHost(
+ 
+   scoped_process_host_observation_.Observe(worker_process_host_.get());
+ 
+-  service_->NotifyWorkerCreated(this);
++  service_->NotifyWorkerCreated(this, braid_parent);
+ 
+   auto* ancestor_render_frame_host = GetAncestorRenderFrameHost();
+   if (ancestor_render_frame_host) {
+@@ -661,6 +663,10 @@ void DedicatedWorkerHost::DidStartScriptLoad(
+ 
+ void DedicatedWorkerHost::ScriptLoadStartFailed(
+     const network::URLLoaderCompletionStatus& status) {
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(GetProcessHost()->GetBrowserContext(),
++                                  "dedicated-start-failed");
++  }
+   auto* ancestor_render_frame_host = GetAncestorRenderFrameHost();
+   if (ancestor_render_frame_host) {
+     // Notify that the loading failed to DevTools. It fires
+@@ -903,6 +909,10 @@ void DedicatedWorkerHost::CreateNestedDedicatedWorker(
+   RenderFrameHost* ancestor_render_frame_host =
+       ancestor_document_.AsRenderFrameHostIfValid();
+   if (!ancestor_render_frame_host) {
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(GetProcessHost()->GetBrowserContext(),
++                                    "dedicated-nested-factory-lost");
++    }
+     // The ancestor frame may have already been closed. In that case, the worker
+     // will soon be terminated too, so abort the connection.
+     return;
+diff --git a/content/browser/worker_host/dedicated_worker_host.h b/content/browser/worker_host/dedicated_worker_host.h
+index 5bb4319..9f96e1a 100644
+--- a/content/browser/worker_host/dedicated_worker_host.h
++++ b/content/browser/worker_host/dedicated_worker_host.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
+@@ -123,7 +124,8 @@ class CONTENT_EXPORT DedicatedWorkerHost final
+       base::WeakPtr<CrossOriginEmbedderPolicyReporter> creator_coep_reporter,
+       const base::UnguessableToken& creator_network_restrictions_id,
+       mojo::PendingReceiver<blink::mojom::DedicatedWorkerHost> host,
+-      net::StorageAccessApiStatus storage_access_api_status);
++      net::StorageAccessApiStatus storage_access_api_status,
++      const std::string& braid_parent = {});
+ 
+   DedicatedWorkerHost(const DedicatedWorkerHost&) = delete;
+   DedicatedWorkerHost& operator=(const DedicatedWorkerHost&) = delete;
+diff --git a/content/browser/worker_host/dedicated_worker_host_factory_impl.cc b/content/browser/worker_host/dedicated_worker_host_factory_impl.cc
+index 754551e..6d11ef6 100644
+--- a/content/browser/worker_host/dedicated_worker_host_factory_impl.cc
++++ b/content/browser/worker_host/dedicated_worker_host_factory_impl.cc
+@@ -11,6 +11,7 @@
+ #include "base/memory/safety_checks.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "content/browser/devtools/devtools_throttle_handle.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/worker_devtools_manager.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/storage_partition_impl.h"
+@@ -94,10 +95,53 @@ DedicatedWorkerHostFactoryImpl::DedicatedWorkerHostFactoryImpl(
+       creator_network_restrictions_id_(creator_network_restrictions_id) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+   CHECK(creator_client_security_state_, base::NotFatalUntil::M160);
++  if (protocol::BraidProducerEnabled()) {
++    if (const auto* worker =
++            std::get_if<blink::DedicatedWorkerToken>(&creator_)) {
++      auto* service = GetDedicatedWorkerServiceImplForRenderProcessHost(
++          RenderProcessHost::FromID(worker_process_id_));
++      if (service) {
++        if (auto* host = service->GetDedicatedWorkerHostFromToken(*worker)) {
++          braid_creator_worker_ = host->GetWeakPtr();
++        }
++      }
++    } else if (auto* frame = RenderFrameHostImpl::From(
++                   ancestor_document_.AsRenderFrameHostIfValid());
++               frame && frame->GetGlobalId() ==
++                            std::get<GlobalRenderFrameHostId>(creator_)) {
++      if (const auto* original = frame->GetBraidProducerBrokerDocument()) {
++        braid_creator_document_ = *original;
++      }
++    }
++  }
+ }
+ 
+ DedicatedWorkerHostFactoryImpl::~DedicatedWorkerHostFactoryImpl() = default;
+ 
++std::string DedicatedWorkerHostFactoryImpl::GetBraidCreatorToken(
++    RenderProcessHost* process,
++    DedicatedWorkerServiceImpl* service) const {
++  if (braid_creator_worker_ &&
++      braid_creator_worker_->GetProcessHost() == process) {
++    const auto& token = braid_creator_worker_->GetToken();
++    if (service->GetDedicatedWorkerHostFromToken(token) ==
++        braid_creator_worker_.get()) {
++      return token.ToString();
++    }
++  }
++  if (braid_creator_document_) {
++    auto* frame = RenderFrameHostImpl::From(
++        ancestor_document_.AsRenderFrameHostIfValid());
++    if (frame && frame->GetProcess() == process) {
++      const auto* original = frame->GetBraidProducerBrokerDocument();
++      if (original && *original == *braid_creator_document_) {
++        return original->ToString();
++      }
++    }
++  }
++  return {};
++}
++
+ void DedicatedWorkerHostFactoryImpl::CreateWorkerHostAndStartScriptLoad(
+     const blink::DedicatedWorkerToken& token,
+     const GURL& script_url,
+@@ -123,10 +167,19 @@ void DedicatedWorkerHostFactoryImpl::CreateWorkerHostAndStartScriptLoad(
+   auto* worker_process_host = RenderProcessHost::FromID(worker_process_id_);
+   auto* service =
+       GetDedicatedWorkerServiceImplForRenderProcessHost(worker_process_host);
+-  if (!service)
++  if (!service) {
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(render_frame_host().GetBrowserContext(),
++                                    "dedicated-start-process-lost");
++    }
+     return;
++  }
+ 
+   if (service->HasToken(token)) {
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(worker_process_host->GetBrowserContext(),
++                                    "dedicated-token-reused");
++    }
+     mojo::ReportBadMessage("DWH_INVALID_WORKER_TOKEN");
+     return;
+   }
+@@ -197,7 +250,10 @@ void DedicatedWorkerHostFactoryImpl::CreateWorkerHostAndStartScriptLoad(
+       creator_policies_, std::move(creator_coep_reporter_),
+       creator_network_restrictions_id_,
+       pending_remote_host.InitWithNewPipeAndPassReceiver(),
+-      storage_access_api_status);
++      storage_access_api_status,
++      protocol::BraidProducerEnabled()
++          ? GetBraidCreatorToken(worker_process_host, service)
++          : std::string());
+   mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker> broker;
+   host->BindBrowserInterfaceBrokerReceiver(
+       broker.InitWithNewPipeAndPassReceiver());
+diff --git a/content/browser/worker_host/dedicated_worker_host_factory_impl.h b/content/browser/worker_host/dedicated_worker_host_factory_impl.h
+index e8b3fbd..3d78973 100644
+--- a/content/browser/worker_host/dedicated_worker_host_factory_impl.h
++++ b/content/browser/worker_host/dedicated_worker_host_factory_impl.h
+@@ -5,6 +5,10 @@
+ #ifndef CONTENT_BROWSER_WORKER_HOST_DEDICATED_WORKER_HOST_FACTORY_IMPL_H_
+ #define CONTENT_BROWSER_WORKER_HOST_DEDICATED_WORKER_HOST_FACTORY_IMPL_H_
+ 
++#include <optional>
++#include <string>
++
++#include "base/memory/weak_ptr.h"
+ #include "content/browser/network/cross_origin_embedder_policy_reporter.h"
+ #include "content/browser/renderer_host/policy_container_host.h"
+ #include "content/common/content_export.h"
+@@ -20,12 +24,16 @@
+ #include "services/network/public/mojom/client_security_state.mojom-forward.h"
+ #include "services/network/public/mojom/cross_origin_embedder_policy.mojom-forward.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/public/mojom/worker/dedicated_worker_host_factory.mojom.h"
+ #include "url/origin.h"
+ 
+ namespace content {
+ 
++class DedicatedWorkerHost;
++class DedicatedWorkerServiceImpl;
+ class RenderFrameHost;
++class RenderProcessHost;
+ 
+ // A factory for creating DedicatedWorkerHosts. Its lifetime is scoped to the
+ // current document of the ancestor RenderFrameHost via DocumentService. It
+@@ -82,6 +90,9 @@ class CONTENT_EXPORT DedicatedWorkerHostFactoryImpl final
+   // `this` can only be destroyed by DocumentService.
+   ~DedicatedWorkerHostFactoryImpl() override;
+ 
++  std::string GetBraidCreatorToken(RenderProcessHost* process,
++                                   DedicatedWorkerServiceImpl* service) const;
++
+   // blink::mojom::DedicatedWorkerHostFactory:
+   void CreateWorkerHostAndStartScriptLoad(
+       const blink::DedicatedWorkerToken& token,
+@@ -99,6 +110,10 @@ class CONTENT_EXPORT DedicatedWorkerHostFactoryImpl final
+   // See comments on the corresponding members of DedicatedWorkerHost.
+   const DedicatedWorkerCreator creator_;
+   const WeakDocumentPtr ancestor_document_;
++  // A document-scoped factory can outlive its immediate creator worker. A
++  // later lookup by its token alone cannot prove it is the same host.
++  base::WeakPtr<DedicatedWorkerHost> braid_creator_worker_;
++  std::optional<blink::DocumentToken> braid_creator_document_;
+ 
+   // Storage key is used for storage partitioning, and for retrieving the
+   // worker's origin.
+diff --git a/content/browser/worker_host/dedicated_worker_service_impl.cc b/content/browser/worker_host/dedicated_worker_service_impl.cc
+index 6df9570..5b47a81 100644
+--- a/content/browser/worker_host/dedicated_worker_service_impl.cc
++++ b/content/browser/worker_host/dedicated_worker_service_impl.cc
+@@ -5,6 +5,7 @@
+ #include "content/browser/worker_host/dedicated_worker_service_impl.h"
+ 
+ #include "base/observer_list.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/worker_host/dedicated_worker_host.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+@@ -41,11 +42,23 @@ void DedicatedWorkerServiceImpl::EnumerateDedicatedWorkers(Observer* observer) {
+ }
+ 
+ void DedicatedWorkerServiceImpl::NotifyWorkerCreated(
+-    DedicatedWorkerHost* host) {
++    DedicatedWorkerHost* host,
++    const std::string& braid_parent) {
+   bool inserted =
+       dedicated_worker_hosts_.emplace(host->GetToken(), host).second;
+   CHECK(inserted, base::NotFatalUntil::M160);
+ 
++  if (protocol::BraidProducerEnabled()) {
++    auto* context = host->GetProcessHost()->GetBrowserContext();
++    if (braid_parent.empty()) {
++      protocol::BraidProducerRefuse(context, "dedicated-creator-lost");
++    }
++    // The factory checked uniqueness and the native service accepted this
++    // host. A renderer message on the producer stream cannot choose this key.
++    protocol::BraidProducerHostBirth(context, "dedicated",
++                                     host->GetToken().ToString(), braid_parent);
++  }
++
+   for (Observer& observer : observers_) {
+     observer.OnWorkerCreated(host->GetToken(), host->GetProcessHost()->GetID(),
+                              host->GetWorkerStorageKey().origin(),
+@@ -56,6 +69,15 @@ void DedicatedWorkerServiceImpl::NotifyWorkerCreated(
+ void DedicatedWorkerServiceImpl::NotifyBeforeWorkerDestroyed(
+     const blink::DedicatedWorkerToken& dedicated_worker_token,
+     DedicatedWorkerCreator creator) {
++  if (protocol::BraidProducerEnabled()) {
++    if (auto* host = GetDedicatedWorkerHostFromToken(dedicated_worker_token)) {
++      protocol::BraidProducerHostDeath(
++          host->GetProcessHost()->GetBrowserContext(), "dedicated",
++          host->GetToken().ToString());
++    } else {
++      protocol::BraidProducerRefuse(nullptr, "dedicated-registration-lost");
++    }
++  }
+   size_t removed = dedicated_worker_hosts_.erase(dedicated_worker_token);
+   CHECK_EQ(1u, removed, base::NotFatalUntil::M160);
+ 
+diff --git a/content/browser/worker_host/dedicated_worker_service_impl.h b/content/browser/worker_host/dedicated_worker_service_impl.h
+index 8e1fec8..692a762 100644
+--- a/content/browser/worker_host/dedicated_worker_service_impl.h
++++ b/content/browser/worker_host/dedicated_worker_service_impl.h
+@@ -5,6 +5,8 @@
+ #ifndef CONTENT_BROWSER_WORKER_HOST_DEDICATED_WORKER_SERVICE_IMPL_H_
+ #define CONTENT_BROWSER_WORKER_HOST_DEDICATED_WORKER_SERVICE_IMPL_H_
+ 
++#include <string>
++
+ #include "base/containers/flat_map.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/observer_list.h"
+@@ -30,7 +32,8 @@ class CONTENT_EXPORT DedicatedWorkerServiceImpl
+   void EnumerateDedicatedWorkers(Observer* observer) override;
+ 
+   // Notifies all observers about a new worker.
+-  void NotifyWorkerCreated(DedicatedWorkerHost* host);
++  void NotifyWorkerCreated(DedicatedWorkerHost* host,
++                           const std::string& braid_parent = {});
+ 
+   // Notifies all observers about a worker being destroyed.
+   void NotifyBeforeWorkerDestroyed(
+diff --git a/content/browser/worker_host/shared_worker_connector_impl.cc b/content/browser/worker_host/shared_worker_connector_impl.cc
+index c58c6bb..e9bc7ce 100644
+--- a/content/browser/worker_host/shared_worker_connector_impl.cc
++++ b/content/browser/worker_host/shared_worker_connector_impl.cc
+@@ -6,6 +6,8 @@
+ 
+ #include "base/memory/ptr_util.h"
+ #include "content/browser/blob_storage/chrome_blob_storage_context.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/storage_partition_impl.h"
+ #include "content/browser/worker_host/shared_worker_service_impl.h"
+ #include "content/public/browser/browser_context.h"
+@@ -44,7 +46,17 @@ SharedWorkerConnectorImpl::SharedWorkerConnectorImpl(
+     GlobalRenderFrameHostId client_render_frame_host_id,
+     const std::optional<blink::StorageKey>& storage_key_override)
+     : client_render_frame_host_id_(client_render_frame_host_id),
+-      storage_key_override_(storage_key_override) {}
++      storage_key_override_(storage_key_override) {
++  if (protocol::BraidProducerEnabled()) {
++    if (auto* frame =
++            RenderFrameHostImpl::FromID(client_render_frame_host_id)) {
++      braid_context_ = frame->GetBrowserContext()->GetWeakPtr();
++      if (const auto* original = frame->GetBraidProducerBrokerDocument()) {
++        braid_creator_document_ = *original;
++      }
++    }
++  }
++}
+ 
+ SharedWorkerConnectorImpl::~SharedWorkerConnectorImpl() = default;
+ 
+@@ -58,6 +70,10 @@ void SharedWorkerConnectorImpl::Connect(
+       RenderProcessHost::FromID(client_render_frame_host_id_.child_id);
+   // The render process was already terminated.
+   if (!host) {
++    if (braid_context_) {
++      protocol::BraidProducerRefuse(braid_context_.get(),
++                                    "shared-creator-process-lost");
++    }
+     mojo::Remote<blink::mojom::SharedWorkerClient> remote_client(
+         std::move(client));
+     remote_client->OnScriptLoadFailed(/*error_message=*/"");
+@@ -75,10 +91,11 @@ void SharedWorkerConnectorImpl::Connect(
+   }
+   SharedWorkerServiceImpl* service = static_cast<SharedWorkerServiceImpl*>(
+       host->GetStoragePartition()->GetSharedWorkerService());
+-  service->ConnectToWorker(
+-      client_render_frame_host_id_, std::move(info), std::move(client),
+-      creation_context_type, blink::MessagePortChannel(std::move(message_port)),
+-      std::move(blob_url_loader_factory), storage_key_override_);
++  service->ConnectToWorker(client_render_frame_host_id_, std::move(info),
++                           std::move(client), creation_context_type,
++                           blink::MessagePortChannel(std::move(message_port)),
++                           std::move(blob_url_loader_factory),
++                           storage_key_override_, braid_creator_document_);
+ }
+ 
+ }  // namespace content
+diff --git a/content/browser/worker_host/shared_worker_connector_impl.h b/content/browser/worker_host/shared_worker_connector_impl.h
+index 1fbe14d..0cd11d4 100644
+--- a/content/browser/worker_host/shared_worker_connector_impl.h
++++ b/content/browser/worker_host/shared_worker_connector_impl.h
+@@ -5,6 +5,9 @@
+ #ifndef CONTENT_BROWSER_WORKER_HOST_SHARED_WORKER_CONNECTOR_IMPL_H_
+ #define CONTENT_BROWSER_WORKER_HOST_SHARED_WORKER_CONNECTOR_IMPL_H_
+ 
++#include <optional>
++
++#include "base/memory/weak_ptr.h"
+ #include "base/types/pass_key.h"
+ #include "content/common/content_export.h"
+ #include "content/public/browser/global_routing_id.h"
+@@ -12,10 +15,12 @@
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "third_party/blink/public/common/messaging/message_port_descriptor.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/public/mojom/worker/shared_worker_connector.mojom.h"
+ 
+ namespace content {
+ 
++class BrowserContext;
+ class StorageAccessHandle;
+ 
+ // Instances of this class live on the UI thread and have their lifetime bound
+@@ -55,6 +60,10 @@ class CONTENT_EXPORT SharedWorkerConnectorImpl
+   // Used for permission checks, metrics, and events.
+   const GlobalRenderFrameHostId client_render_frame_host_id_;
+ 
++  // The self-owned connector can outlive the document that requested it.
++  base::WeakPtr<BrowserContext> braid_context_;
++  std::optional<blink::DocumentToken> braid_creator_document_;
++
+   // Used to force a first-party StorageKey when needed by StorageAccessHandle.
+   const std::optional<blink::StorageKey> storage_key_override_;
+ };
+diff --git a/content/browser/worker_host/shared_worker_host.cc b/content/browser/worker_host/shared_worker_host.cc
+index dcbf9f9..353074a 100644
+--- a/content/browser/worker_host/shared_worker_host.cc
++++ b/content/browser/worker_host/shared_worker_host.cc
+@@ -16,6 +16,7 @@
+ #include "content/browser/broadcast_channel/broadcast_channel_service.h"
+ #include "content/browser/code_cache/generated_code_cache_context.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/shared_worker_devtools_manager.h"
+ #include "content/browser/loader/url_loader_factory_utils.h"
+ #include "content/browser/network/cross_origin_embedder_policy_reporter.h"
+@@ -221,6 +222,11 @@ SharedWorkerHost::~SharedWorkerHost() {
+     }
+   } else {
+     // Tell clients that this worker failed to start.
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(
++          GetStoragePartitionImpl()->browser_context(),
++          "shared-start-unfinished");
++    }
+     for (const ClientInfo& info : clients_) {
+       info.client->OnScriptLoadFailed(/*error_message=*/"");
+     }
+@@ -1288,6 +1294,10 @@ void SharedWorkerHost::DestructIfNoClients() {
+ }
+ 
+ void SharedWorkerHost::OnWorkerConnectionLost() {
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerRefuse(GetStoragePartitionImpl()->browser_context(),
++                                  "shared-worker-connection-lost");
++  }
+   // This will destroy |this| resulting in client's observing their mojo
+   // connection being dropped.
+   RecordDestructionSource(
+diff --git a/content/browser/worker_host/shared_worker_service_impl.cc b/content/browser/worker_host/shared_worker_service_impl.cc
+index 905f1ea..0d89d4d 100644
+--- a/content/browser/worker_host/shared_worker_service_impl.cc
++++ b/content/browser/worker_host/shared_worker_service_impl.cc
+@@ -19,6 +19,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/observer_list.h"
+ #include "base/timer/elapsed_timer.h"
++#include "content/browser/devtools/protocol/braid_producer_api.h"
+ #include "content/browser/devtools/shared_worker_devtools_agent_host.h"
+ #include "content/browser/loader/file_url_loader_factory.h"
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+@@ -130,12 +131,17 @@ void SharedWorkerServiceImpl::ConnectToWorker(
+     blink::mojom::SharedWorkerCreationContextType creation_context_type,
+     const blink::MessagePortChannel& message_port,
+     scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
+-    const std::optional<blink::StorageKey>& storage_key_override) {
++    const std::optional<blink::StorageKey>& storage_key_override,
++    std::optional<blink::DocumentToken> braid_creator_document) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+ 
+   RenderFrameHostImpl* render_frame_host =
+       RenderFrameHostImpl::FromID(client_render_frame_host_id);
+   if (!render_frame_host) {
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(storage_partition_->browser_context(),
++                                    "shared-creator-frame-lost");
++    }
+     // TODO(crbug.com/40340498): Support the case where the requester is a
+     // worker (i.e., nested worker).
+     ScriptLoadFailed(std::move(client), /*error_message=*/"");
+@@ -306,6 +312,12 @@ void SharedWorkerServiceImpl::ConnectToWorker(
+       return;
+     }
+ 
++    // A second connection is not a new execution. This journal has no
++    // transfer receipt for the added client; keep the original host enrolled.
++    if (protocol::BraidProducerEnabled()) {
++      protocol::BraidProducerRefuse(storage_partition_->browser_context(),
++                                    "shared-client-transfer-untracked");
++    }
+     host->AddClient(std::move(client), client_render_frame_host_id,
+                     message_port);
+     return;
+@@ -336,7 +348,8 @@ void SharedWorkerServiceImpl::ConnectToWorker(
+   host = CreateWorker(
+       *render_frame_host, instance, std::move(info->content_security_policies),
+       std::move(info->outside_fetch_client_settings_object), partition_domain,
+-      message_port, std::move(blob_url_loader_factory), storage_key_override);
++      message_port, std::move(blob_url_loader_factory), storage_key_override,
++      braid_creator_document);
+   if (!host) {
+     ScriptLoadFailed(std::move(client), /*error_message=*/"");
+     return;
+@@ -373,6 +386,11 @@ void SharedWorkerServiceImpl::NotifyWorkerCreated(
+ 
+ void SharedWorkerServiceImpl::NotifyBeforeWorkerDestroyed(
+     const blink::SharedWorkerToken& token) {
++  // Includes bulk Shutdown()/service destruction, which bypass DestroyHost().
++  if (protocol::BraidProducerEnabled()) {
++    protocol::BraidProducerHostDeath(storage_partition_->browser_context(),
++                                     "shared", token.ToString());
++  }
+   for (Observer& observer : observers_)
+     observer.OnBeforeWorkerDestroyed(token);
+ }
+@@ -424,7 +442,8 @@ SharedWorkerHost* SharedWorkerServiceImpl::CreateWorker(
+     const std::string& storage_domain,
+     const blink::MessagePortChannel& message_port,
+     scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
+-    const std::optional<blink::StorageKey>& storage_key_override) {
++    const std::optional<blink::StorageKey>& storage_key_override,
++    const std::optional<blink::DocumentToken>& braid_creator_document) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+   CHECK(!blob_url_loader_factory || instance.url().SchemeIsBlob(),
+         base::NotFatalUntil::M160);
+@@ -483,6 +502,23 @@ SharedWorkerHost* SharedWorkerServiceImpl::CreateWorker(
+   SharedWorkerHost* host = insertion_result.first->get();
+   shared_worker_hosts_[host->token()] = host;
+ 
++  if (protocol::BraidProducerEnabled()) {
++    auto* context = storage_partition_->browser_context();
++    std::string parent;
++    const auto* original = creator.GetBraidProducerBrokerDocument();
++    if (original && braid_creator_document == *original &&
++        creator.GetBrowserContext() == context) {
++      parent = original->ToString();
++    } else {
++      protocol::BraidProducerRefuse(context, "shared-creator-document-lost");
++    }
++    protocol::BraidProducerHostBirth(context, "shared",
++                                     host->token().ToString(), parent);
++    // The connector identifies the first client, but does not carry a
++    // producer handoff. This also catches a start from an unbound client.
++    protocol::BraidProducerRefuse(context, "shared-start-handoff-untracked");
++  }
++
+   std::string fetch_event_client_id;
+   if (creator.GetLastCommittedServiceWorkerClient()) {
+     fetch_event_client_id =
+diff --git a/content/browser/worker_host/shared_worker_service_impl.h b/content/browser/worker_host/shared_worker_service_impl.h
+index 6c10e15..d0abd87 100644
+--- a/content/browser/worker_host/shared_worker_service_impl.h
++++ b/content/browser/worker_host/shared_worker_service_impl.h
+@@ -92,7 +92,8 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
+       blink::mojom::SharedWorkerCreationContextType creation_context_type,
+       const blink::MessagePortChannel& port,
+       scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
+-      const std::optional<blink::StorageKey>& storage_key_override);
++      const std::optional<blink::StorageKey>& storage_key_override,
++      std::optional<blink::DocumentToken> braid_creator_document = {});
+ 
+   // Returns the SharedWorkerHost associated with this token. Clients should
+   // not hold on to the pointer, as it may become invalid when the worker exits.
+@@ -145,7 +146,8 @@ class CONTENT_EXPORT SharedWorkerServiceImpl : public SharedWorkerService {
+       const std::string& storage_domain,
+       const blink::MessagePortChannel& message_port,
+       scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
+-      const std::optional<blink::StorageKey>& storage_key_override);
++      const std::optional<blink::StorageKey>& storage_key_override,
++      const std::optional<blink::DocumentToken>& braid_creator_document = {});
+ 
+   void StartWorker(base::WeakPtr<SharedWorkerHost> host,
+                    const blink::MessagePortChannel& message_port,

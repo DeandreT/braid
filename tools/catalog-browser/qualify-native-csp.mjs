@@ -1,4 +1,3 @@
-// This entry point is intentionally not used by the ordinary catalog suite.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -6,13 +5,18 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
   readSync,
+  realpathSync,
+  rmSync,
 } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const schema = "braid.catalog-native-csp-pair.v1";
 const driverRequire = "./index.js";
@@ -46,9 +50,13 @@ const digest = (value) =>
 const refusal = (reason) => new Error(`catalog native CSP: ${reason}`);
 
 export function requestFrom(args) {
-  if (args[0] !== "--qualify")
-    throw refusal("disabled; explicit --qualify required");
+  const diagnostic = args[0] === "--diagnose-owners";
+  if (args[0] !== "--qualify" && !diagnostic)
+    throw refusal(
+      "disabled; explicit --qualify required for preflight, --diagnose-owners for the refusal diagnostic",
+    );
   const allowed = new Set(["--pair", "--pair-sha256", "--origin"]);
+  if (diagnostic) allowed.add("--owner-release-sha256");
   const options = new Map();
   for (let i = 1; i < args.length; i += 2) {
     const key = args[i];
@@ -76,6 +84,14 @@ export function requestFrom(args) {
     );
   if (!isLoopbackOrigin(origin))
     throw refusal("exact nonprivileged 127.0.0.1 HTTP origin required");
+  if (diagnostic) {
+    const ownerReleaseSha256 = options.get("--owner-release-sha256");
+    if (!digest(ownerReleaseSha256))
+      throw refusal(
+        "diagnostic requires the SHA-256 of the released catalog owner record",
+      );
+    return Object.freeze({ record, pin, origin, ownerReleaseSha256 });
+  }
   return Object.freeze({ record, pin, origin });
 }
 
@@ -292,7 +308,7 @@ export function assertLoopbackOnly(interfaces) {
     throw refusal("isolated network with reachable loopback required");
 }
 
-function inspectInput(request) {
+export function inspectInput(request) {
   if (
     process.platform !== "linux" ||
     process.arch !== "x64" ||
@@ -358,7 +374,6 @@ export function sandboxLaunchOptions(plan, home, temporary) {
   };
 }
 
-/** Future adapter must pass the module and Chromium object actually used by the test runner. */
 export function assertDriverInstance(
   plan,
   admittedModule,
@@ -375,17 +390,340 @@ export function assertDriverInstance(
     throw refusal("test runner did not use the admitted driver instance");
 }
 
+// Start from the catalog fixture's dependency, then the actual CJS fixture
+// implementation in playwright/lib/index.js, not a repository-root lookup.
+function runnerInstallation() {
+  const app = createRequire(
+    new URL("../../apps/web/tests/catalog.fixture.ts", import.meta.url),
+  );
+  const wrapper = createRequire(app.resolve("@playwright/test"));
+  const runner = createRequire(wrapper.resolve("playwright/test"));
+  const fixtures = createRequire(runner.resolve("./lib/index"));
+  if (
+    wrapper("./package.json").version !== "1.64.0" ||
+    runner("./package.json").version !== "1.64.0"
+  )
+    throw refusal("pinned @playwright/test and playwright 1.64.0 required");
+  return { cli: app.resolve("@playwright/test/cli"), runner, fixtures };
+}
+
+function pairedInstallation(plan) {
+  const { cli, runner, fixtures } = runnerInstallation();
+  // The public test entry also imports playwright/index.js. Reject a nested
+  // second core, even when the two packages happen to have identical bytes.
+  for (const from of [runner, fixtures]) {
+    if (realpathSync(from.resolve("playwright-core")) !== plan.driverEntry)
+      throw refusal(
+        "packaged Playwright does not resolve the admitted driver entry",
+      );
+  }
+  return { cli, fixtures };
+}
+
+export const preflightProject = "catalog-native-preflight";
+export const diagnosticProject = "catalog-paired-owner-diagnostic";
+export function nativeProject() {
+  if (Object.hasOwn(process.env, "BRAID_CATALOG_OWNER_RELEASE_SHA256"))
+    return diagnosticProject;
+  if (
+    Object.hasOwn(process.env, "BRAID_CATALOG_NATIVE_PAIR") ||
+    Object.hasOwn(process.env, "BRAID_CATALOG_NATIVE_PAIR_SHA256")
+  )
+    return preflightProject;
+  return undefined;
+}
+
+// The admitted artifact is the existing product release, not a provider of
+// browser evidence. The real operator still performs its independent release,
+// observer, source, publication, resource-absence and fixture checks.
+function privateBytes(path, maximum) {
+  const parent = dirname(path);
+  const dir = lstatSync(parent);
+  if (
+    resolve(path) !== path ||
+    realpathSync(parent) !== parent ||
+    !dir.isDirectory() ||
+    dir.uid !== process.getuid() ||
+    (dir.mode & 0o777) !== 0o700
+  )
+    throw refusal(
+      "diagnostic requires the owned private catalog release directory",
+    );
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const st = fstatSync(fd);
+    if (
+      !st.isFile() ||
+      st.uid !== dir.uid ||
+      (st.mode & 0o777) !== 0o600 ||
+      st.size > maximum
+    )
+      throw refusal(
+        "diagnostic requires a bounded owned private catalog release file",
+      );
+    const bytes = readFileSync(fd);
+    if (bytes.length > maximum)
+      throw refusal("catalog release input exceeds limit");
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function verifyReleasedOwner(
+  releaseBytes,
+  releasePin,
+  configBytes,
+  operatorBytes,
+) {
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  if (sha(releaseBytes) !== releasePin)
+    throw refusal("diagnostic catalog release pin differs");
+  const release = JSON.parse(releaseBytes);
+  if (
+    release.schemaVersion !== "braid.catalog-browser-release.v1" ||
+    release.released !== true ||
+    release.sourceAndPublicationsAccepted !== true ||
+    release.outerObserversAccepted !== true ||
+    release.configurationSha256 !== sha(configBytes) ||
+    release.operatorSha256 !== sha(operatorBytes)
+  )
+    throw refusal(
+      "diagnostic catalog release is held or differs from its operator/configuration",
+    );
+}
+
+export function admittedProduct(plan, releasePin) {
+  const operator = fileURLToPath(new URL("./operator.mjs", import.meta.url));
+  const config = process.env.BRAID_CATALOG_BROWSER_OPERATOR_CONFIG;
+  const manifest = process.env.BRAID_CATALOG_BROWSER_MANIFEST;
+  if (
+    !digest(releasePin) ||
+    process.env.BRAID_CATALOG_BROWSER_OPERATOR !== operator ||
+    !config ||
+    !manifest ||
+    resolve(config) !== config ||
+    resolve(manifest) !== manifest ||
+    dirname(config) !== dirname(manifest)
+  )
+    throw refusal(
+      "diagnostic requires the pinned release, checkout operator, private config and manifest",
+    );
+  try {
+    const bytes = privateBytes(config, 16 * 1024 * 1024);
+    const cfg = JSON.parse(bytes);
+    if (
+      cfg.schemaVersion !== "braid.catalog-browser-operator-config.v1" ||
+      cfg.runtimeReleased !== true ||
+      cfg.readOrigin !== plan.origin ||
+      cfg.manifestPath !== manifest ||
+      cfg.privateDirectory !== dirname(config) ||
+      dirname(cfg.releasePath) !== dirname(config) ||
+      cfg.source?.workspace !==
+        dirname(fileURLToPath(new URL("../../package.json", import.meta.url)))
+    )
+      throw refusal(
+        "diagnostic catalog configuration does not bind this release, checkout and origin",
+      );
+    const releaseBytes = privateBytes(cfg.releasePath, 65536);
+    verifyReleasedOwner(
+      releaseBytes,
+      releasePin,
+      bytes,
+      readFileSync(operator),
+    );
+    return Object.freeze({
+      operator,
+      config,
+      manifest,
+      origin: plan.origin,
+      fixtureId: cfg.fixtureId,
+    });
+  } catch (error) {
+    if (error.message?.startsWith("catalog native CSP: ")) throw error;
+    throw refusal("private catalog owner inputs could not be verified");
+  }
+}
+
+// An identity check only. Neither a matching installed core nor this
+// function's return value admits a pair or creates a browser owner.
+export function verifyWorkerDriver(driverEntry, playwright) {
+  const { fixtures } = pairedInstallation({ driverEntry });
+  const core = fixtures(driverEntry);
+  assertDriverInstance(
+    { driverEntry },
+    core,
+    realpathSync(fixtures.resolve("playwright-core")),
+    playwright,
+    playwright.chromium,
+  );
+  if (
+    core !== fixtures("playwright-core") ||
+    core !==
+      fixtures(join(dirname(driverEntry), "lib/coreBundle.js")).inprocess
+        .playwright ||
+    core.chromium._playwright !== core ||
+    core.chromium._connection !== core._connection ||
+    typeof core._connection?.toImpl !== "function"
+  )
+    throw refusal(
+      "packaged runner does not own the admitted in-process Chromium driver",
+    );
+}
+
+export function bindWorkerDriver(playwright) {
+  const { fixtures: workerRequire } = runnerInstallation();
+  const loaded = workerRequire.cache[workerRequire.resolve("playwright-core")];
+  if (
+    loaded?.exports !== playwright ||
+    playwright?.chromium?._playwright !== playwright
+  )
+    throw refusal(
+      "worker playwright fixture is not the pinned runner's loaded core instance",
+    );
+  if (process.versions.bun !== "1.4.5")
+    throw refusal("packaged Bun 1.4.5 worker runtime required");
+  if (
+    !process.env.BRAID_CATALOG_NATIVE_PAIR ||
+    !process.env.BRAID_CATALOG_NATIVE_PAIR_SHA256
+  )
+    throw refusal(
+      "packaged worker requires both the immutable pair record and its independently admitted SHA-256",
+    );
+  const diagnostic = nativeProject() === diagnosticProject;
+  const request = requestFrom([
+    diagnostic ? "--diagnose-owners" : "--qualify",
+    "--pair",
+    process.env.BRAID_CATALOG_NATIVE_PAIR,
+    "--pair-sha256",
+    process.env.BRAID_CATALOG_NATIVE_PAIR_SHA256,
+    "--origin",
+    process.env.BRAID_CATALOG_BASE_URL,
+    ...(diagnostic
+      ? [
+          "--owner-release-sha256",
+          process.env.BRAID_CATALOG_OWNER_RELEASE_SHA256,
+        ]
+      : []),
+  ]);
+  let plan;
+  try {
+    plan = inspectInput(request);
+  } catch (error) {
+    if (error.message?.startsWith("catalog native CSP: ")) throw error;
+    throw refusal("immutable pair inputs could not be verified");
+  }
+  verifyWorkerDriver(plan.driverEntry, playwright);
+  const bundle = workerRequire(
+    join(dirname(plan.driverEntry), "lib/coreBundle.js"),
+  );
+  if (typeof bundle.utils?.BraidDocumentEndReader !== "function")
+    throw refusal("paired driver is missing the launch-owned terminal reader");
+  return Object.freeze({ plan, core: playwright });
+}
+
 export function requireNativeCutoff() {
-  // No packaged transport has been reviewed. Do not load a caller-supplied
-  // adapter, call experimental document CDP commands, or start any child.
+  // The paired journal cannot cover script at original registration.
+  // No configuration, adapter, or outcome of a preflight opens this gate.
   throw refusal(
     "unsupported: native generation and browser-wide cutoff adapter is unavailable",
   );
 }
 
-export function main(args, inspect = inspectInput) {
+export function main(args) {
   const request = requestFrom(args);
-  inspect(request);
+  const plan = inspectInput(request);
+  const { cli } = pairedInstallation(plan);
+  const cwd = fileURLToPath(new URL("../../apps/web/", import.meta.url));
+  const product =
+    request.ownerReleaseSha256 &&
+    admittedProduct(plan, request.ownerReleaseSha256);
+  const env = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    BRAID_CHROME: plan.chrome,
+    BRAID_CATALOG_BASE_URL: request.origin,
+    BRAID_CATALOG_NATIVE_PAIR: request.record,
+    BRAID_CATALOG_NATIVE_PAIR_SHA256: request.pin,
+  };
+  let preflightOutput;
+  try {
+    // Use the same Bun runtime, pinned Playwright CLI, catalog config, spec
+    // and worker fixtures as test:catalog-browser. Preflight needs no display.
+    if (
+      execFileSync("bun", ["--version"], {
+        encoding: "utf8",
+        cwd,
+        timeout: 5000,
+      }).trim() !== "1.4.5"
+    )
+      throw refusal("packaged Bun 1.4.5 runtime required");
+    if (product) {
+      // Only this explicit, released diagnostic uses the normal isolated
+      // display launcher. Preflight never inherits operator or release inputs.
+      execFileSync(
+        "bun",
+        [
+          "run",
+          "test:catalog-browser",
+          `--project=${diagnosticProject}`,
+          "--output",
+          mkdtempSync(join(dirname(product.config), "catalog-owner-results-")),
+        ],
+        {
+          cwd: fileURLToPath(new URL("../../", import.meta.url)),
+          env: {
+            ...env,
+            BRAID_CATALOG_BROWSER_OPERATOR: product.operator,
+            BRAID_CATALOG_BROWSER_OPERATOR_CONFIG: product.config,
+            BRAID_CATALOG_BROWSER_MANIFEST: product.manifest,
+            BRAID_CATALOG_OWNER_RELEASE_SHA256: request.ownerReleaseSha256,
+          },
+          stdio: "inherit",
+          timeout: 1_020_000,
+        },
+      );
+    } else {
+      preflightOutput = mkdtempSync(
+        join(tmpdir(), "catalog-native-preflight-"),
+      );
+      execFileSync(
+        "bun",
+        [
+          cli,
+          "test",
+          "--config",
+          "playwright.catalog.config.ts",
+          `--project=${preflightProject}`,
+          "catalog-history.spec.ts",
+          "--output",
+          preflightOutput,
+        ],
+        {
+          cwd,
+          env,
+          stdio: "inherit",
+          timeout: 120_000,
+        },
+      );
+    }
+  } catch (error) {
+    if (error.message?.startsWith("catalog native CSP: ")) throw error;
+    throw refusal(
+      product
+        ? "packaged catalog owner diagnostic did not complete"
+        : "packaged catalog worker preflight did not admit the run",
+    );
+  } finally {
+    if (preflightOutput)
+      rmSync(preflightOutput, { recursive: true, force: true });
+  }
+  // Even a successful refusal diagnostic, or an unexpectedly skipped worker,
+  // never returns a qualifying process status.
   requireNativeCutoff();
 }
 

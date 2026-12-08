@@ -254,24 +254,32 @@ const comparisonReady = (target: Page) =>
 
 /**
  * Waits for a saved upload or append. When the service could not confirm the call, the page
- * offers an idempotent resend of the original request, which is used a bounded number of times.
+ * offers deliberate recovery of the same operation. A known pending operation can be resumed
+ * without resending the file; use the original resend only when the page offers it.
  */
 async function awaitSaved(
   saved: Locator,
   unknown: Locator,
   resend: RegExp,
+  operation: "upload" | "append",
 ): Promise<void> {
-  const retry = page.getByRole("button", { name: resend });
+  const resendButton = page
+    .getByRole("button", { name: resend })
+    .and(page.locator("button:enabled"));
+  const resumeButton = page
+    .getByRole("button", { name: `Resume ${operation}`, exact: true })
+    .and(page.locator("button:enabled"));
+  const recovery = resendButton.or(resumeButton).first();
   for (let attempt = 1; ; attempt++) {
     await expect(saved.or(unknown).first()).toBeVisible({ timeout: 180_000 });
     if (await saved.isVisible()) return;
     // While the page still waits on the original call, that call can confirm the save; the
-    // resend is offered only once waiting has ended.
-    await expect(saved.or(retry).first()).toBeVisible({ timeout: 180_000 });
+    // deliberate recovery controls are enabled only once waiting has ended.
+    await expect(saved.or(recovery).first()).toBeVisible({ timeout: 180_000 });
     if (await saved.isVisible()) return;
     expect(attempt).toBeLessThan(4);
-    recoveries.push("unconfirmed upload");
-    await retry.click();
+    recoveries.push(`unconfirmed ${operation}`);
+    await recovery.click();
   }
 }
 
@@ -316,9 +324,22 @@ test("signs in through the Session host's Microsoft sign-in", async () => {
       url.pathname === "/sign-in" &&
       url.searchParams.get("returnTo") === projects,
   );
-  await expect(signInStatus(page)).toHaveText(
-    "You are signed out. Sign in to open your workspace.",
+  const signedOut = signInStatus(page).and(
+    page.getByText("You are signed out. Sign in to open your workspace.", {
+      exact: true,
+    }),
   );
+  const checkAgain = page.getByRole("button", {
+    name: "Check again",
+    exact: true,
+  });
+  for (let attempt = 0; ; attempt++) {
+    await expect(signedOut.or(checkAgain).first()).toBeVisible();
+    if (await signedOut.isVisible()) break;
+    expect(attempt).toBeLessThan(2);
+    recoveries.push("initial sign-in status");
+    await checkAgain.click();
+  }
   let returnTo = projects;
   for (let attempt = 1; ; attempt++) {
     await page
@@ -404,6 +425,7 @@ test("uploads a native mapping through the Ferrule service into Blob storage", a
     saved,
     page.getByRole("heading", { name: "Upload outcome is unknown" }),
     /^Resend original (upload|file)$/,
+    "upload",
   );
   scopes.first = ids(
     (await saved
@@ -474,24 +496,41 @@ async function generate(
   const generateButton = reports
     .getByRole("button", { name: `Generate ${name}`, exact: true })
     .first();
-  await expect(done.or(generateButton).first()).toBeVisible({
-    timeout: 180_000,
-  });
-  if (await done.isVisible()) return;
-  try {
-    await generateButton.click({ timeout: 10_000 });
-  } catch (error) {
-    if (!(await done.isVisible())) throw error;
-  }
   const failed = reports.getByRole("heading", {
     name: `${name === "explanation" ? "Explanation" : "Validation"}: Attempt failed`,
   });
+  const checkProgress = reports.getByRole("button", {
+    name: "Check progress",
+    exact: true,
+  });
+  const ready = done.or(failed).or(checkProgress).first();
+  await expect(ready.or(generateButton).first()).toBeVisible({
+    timeout: 180_000,
+  });
+  if (await done.isVisible()) return;
+  if (await generateButton.isVisible()) {
+    try {
+      await generateButton.click({ timeout: 10_000 });
+    } catch (error) {
+      if (!(await ready.isVisible())) throw error;
+    }
+  }
   const operation = name === "explanation" ? "projection" : "validation";
-  for (let attempt = 1; ; attempt++) {
+  let progressReads = 0;
+  let derivationRetries = 0;
+  for (;;) {
     await settleReports(reports);
-    await expect(done.or(failed)).toBeVisible({ timeout: 180_000 });
+    await expect(ready).toBeVisible({ timeout: 180_000 });
     if (await done.isVisible()) return;
-    expect(attempt).toBeLessThan(4);
+    if (!(await failed.isVisible())) {
+      expect(++progressReads).toBeLessThanOrEqual(3);
+      recoveries.push(`${name} progress read`);
+      await checkProgress.click();
+      if (name === "validation" && !(await done.isVisible()))
+        await reportAction(reports, "Read validation again");
+      continue;
+    }
+    expect(++derivationRetries).toBeLessThanOrEqual(3);
     recoveries.push(`${name} derivation`);
     const report = await read<{ nextAttemptAtUtc: string | null }>(
       target,
@@ -622,8 +661,9 @@ async function submitPreview(target: Page): Promise<string> {
   return runId;
 }
 
-const shipment = (generatedAt: string) =>
-  `{\n  "orderId": "SO-1",\n  "region": "west",\n  "generatedAt": "${generatedAt}",\n  "currency": "EUR",\n  "express": true,\n  "items": [\n    {\n      "sku": "A",\n      "quantity": 2\n    },\n    {\n      "sku": "B",\n      "quantity": 9007199254740993\n    }\n  ]\n}\n`;
+type OrderField = "orderId" | "orderNumber";
+const shipment = (generatedAt: string, orderField: OrderField = "orderId") =>
+  `{\n  "${orderField}": "SO-1",\n  "region": "west",\n  "generatedAt": "${generatedAt}",\n  "currency": "EUR",\n  "express": true,\n  "items": [\n    {\n      "sku": "A",\n      "quantity": 2\n    },\n    {\n      "sku": "B",\n      "quantity": 9007199254740993\n    }\n  ]\n}\n`;
 
 test("runs a preview of sample JSON through the worker and the Ferrule service", async () => {
   await openCatalog(revisionPath(scopes.first!), revisionReady);
@@ -639,11 +679,11 @@ test("runs a preview of sample JSON through the worker and the Ferrule service",
   await expect(region).toContainText(runId);
   await expect(region).toContainText("1 of 3");
   await region.getByRole("button", { name: "Show Shipment" }).click();
-  const text = (await page
+  const document = page
     .getByRole("tabpanel", { name: "Result", exact: true })
-    .getByRole("region", { name: "Document bytes", exact: true })
-    .locator("pre")
-    .textContent())!;
+    .getByRole("region", { name: "Document bytes", exact: true });
+  await document.getByRole("button", { name: "Raw text", exact: true }).click();
+  const text = (await document.locator("pre").textContent())!;
   const generatedAt = /"generatedAt": "([^"]+)"/.exec(text)![1];
   expect(text).toBe(shipment(generatedAt));
 });
@@ -828,6 +868,7 @@ test("compares two revisions of the mapping", async () => {
     saved,
     page.getByRole("heading", { name: "Append outcome is unknown" }),
     /^Resend original (append|file)$/,
+    "append",
   );
   scopes.second = ids(
     (await saved
@@ -859,8 +900,8 @@ test("compares two revisions of the mapping", async () => {
 const tests = (target: Page) =>
   target.getByRole("region", { name: "Regression tests", exact: true });
 
-async function openTests(target: Page): Promise<void> {
-  await target.goto(revisionPath(scopes.first!));
+async function openTests(target: Page, scope = scopes.first!): Promise<void> {
+  await target.goto(revisionPath(scope));
   await workflow(target, "Tests").click();
   await expect(
     tests(target).getByRole("button", { name: "Refresh cases" }),
@@ -906,6 +947,8 @@ interface BuildRunView {
 interface BuildApprovalView {
   approvalId: string;
   buildId: string;
+  revision: Scope & { organizationId: string };
+  regressionEvidenceId: string;
   backend: { engineBuild: string };
   profile: { artifactFormat: string };
 }
@@ -928,7 +971,11 @@ function measuredCompiler(): {
 }
 
 /** Enters once; failed checks recover the retained editor without reloading or rebuilding it. */
-async function enterCaseFields(region: Locator): Promise<void> {
+async function enterCaseFields(
+  region: Locator,
+  name: string,
+  orderField: OrderField,
+): Promise<void> {
   const entered: [Locator, string][] = [];
   let recoveriesUsed = 0;
   const assertEntered = async () => {
@@ -997,10 +1044,7 @@ async function enterCaseFields(region: Locator): Promise<void> {
     },
     () => region.getByLabel("Test name", { exact: true }).isVisible(),
   );
-  await enter(
-    region.getByLabel("Test name", { exact: true }),
-    "SO-1 west express",
-  );
+  await enter(region.getByLabel("Test name", { exact: true }), name);
   await enter(
     region.getByLabel("Test date and time (UTC or offset)", { exact: true }),
     "2026-10-20T12:00:00Z",
@@ -1029,7 +1073,7 @@ async function enterCaseFields(region: Locator): Promise<void> {
   // Independently authored expectation: Ferrule's pretty JSON with a final LF and the fixed clock.
   await enter(
     documents.nth(2).getByLabel("Expected UTF-8 text"),
-    shipment("2026-10-20T12:00:00Z"),
+    shipment("2026-10-20T12:00:00Z", orderField),
   );
   await enter(documents.nth(3).getByLabel("Document name"), "summary");
   await enter(
@@ -1066,11 +1110,12 @@ async function enterCaseFields(region: Locator): Promise<void> {
   }
 }
 
-test("saves a regression case with an authored baseline and runs it", async () => {
-  test.setTimeout(900_000);
-  await openTests(page);
+async function savePassingCase(scope: Scope, orderField: OrderField) {
+  await openTests(page, scope);
   const region = tests(page);
-  await enterCaseFields(region);
+  const name =
+    orderField === "orderId" ? "SO-1 west express" : "SO-1 renamed order";
+  await enterCaseFields(region, name, orderField);
   const saved = page.waitForResponse(
     (response) =>
       response.request().method() === "PUT" &&
@@ -1112,11 +1157,11 @@ test("saves a regression case with an authored baseline and runs it", async () =
             .getByRole("button", { name: "Refresh test access", exact: true })
             .click();
         await region
-          .getByRole("button", { name: "Open SO-1 west express", exact: true })
+          .getByRole("button", { name: `Open ${name}`, exact: true })
           .click();
       }
       await expect(
-        region.getByRole("heading", { name: "SO-1 west express · Version 1" }),
+        region.getByRole("heading", { name: `${name} · Version 1` }),
       ).toBeVisible();
       await expect(
         region.getByText(savedCaseId, { exact: true }),
@@ -1131,7 +1176,12 @@ test("saves a regression case with an authored baseline and runs it", async () =
       onRecovery: () => recoveries.push("saved regression read"),
     },
   );
-  caseRuns = [await runCase(page)];
+  return runCase(page);
+}
+
+test("saves a regression case with an authored baseline and runs it", async () => {
+  test.setTimeout(900_000);
+  caseRuns = [await savePassingCase(scopes.first!, "orderId")];
 });
 
 const prepare = (target: Page) =>
@@ -1153,12 +1203,9 @@ async function confirmed(
   return response;
 }
 
-test("prepares and completes a build through the Ferrule service", async () => {
-  // Each attempt may run for up to six minutes, and the run may use every attempt of its budget.
-  test.setTimeout(1_500_000);
-  const first = scopes.first!;
-  const mapping = `/api/v1/organizations/${organization}/projects/${first.projectId}/mappings/${first.mappingId}`;
-  await openCatalog(revisionPath(scopes.first!), revisionReady);
+async function prepareBuild(scope: Scope, evidenceRun: string) {
+  const mapping = `/api/v1/organizations/${organization}/projects/${scope.projectId}/mappings/${scope.mappingId}`;
+  await openCatalog(revisionPath(scope), revisionReady);
   await workflow(page, "Prepare").click();
   const panel = prepare(page);
   // A failed session check while loading clears request authority; the panel then asks for
@@ -1221,8 +1268,9 @@ test("prepares and completes a build through the Ferrule service", async () => {
   await expect(environment.locator("option")).toHaveCount(2);
   await environment.selectOption({ index: 1 });
   await panel
-    .getByRole("button", { name: "Verify this evidence" })
-    .first()
+    .getByRole("listitem")
+    .filter({ has: page.locator("code", { hasText: evidenceRun }) })
+    .getByRole("button", { name: "Verify this evidence", exact: true })
     .click();
   await expect(
     panel.getByRole("status").filter({
@@ -1236,7 +1284,9 @@ test("prepares and completes a build through the Ferrule service", async () => {
     page,
     new URL(approved.url()).pathname,
   );
-  buildId = approval.buildId;
+  const buildId = approval.buildId;
+  expect(approval.revision).toEqual({ organizationId: organization, ...scope });
+  expect(approval.regressionEvidenceId).toBe(evidenceRun);
   expect(buildId).toBe(
     (approved.request().postDataJSON() as { buildId: string }).buildId,
   );
@@ -1266,7 +1316,7 @@ test("prepares and completes a build through the Ferrule service", async () => {
     )
     .toBe(false);
   expect(completed).toMatchObject({ state: "succeeded" });
-  buildAttempt = completed!.attempt;
+  const buildAttempt = completed!.attempt;
   expect(buildAttempt).toBeGreaterThanOrEqual(1);
   expect(buildAttempt).toBeLessThanOrEqual(buildAttemptBudget);
   const artifact = completed!.artifact;
@@ -1282,8 +1332,6 @@ test("prepares and completes a build through the Ferrule service", async () => {
   ).toEqual([
     `${artifact!.sha256}|${artifact!.byteCount}|${approval.approvalId}|2`,
   ]);
-  buildArtifact = artifact;
-
   // The panel shows the same completed result after a refresh through its own control.
   await panel
     .getByRole("button", { name: "Refresh preparation result" })
@@ -1303,6 +1351,16 @@ test("prepares and completes a build through the Ferrule service", async () => {
   await expect(result.locator(".builds-result-details")).toContainText(
     `State: succeeded · Outcome: ${completed!.outcome ?? "not returned"}`,
   );
+  return { buildId, buildArtifact: artifact, buildAttempt };
+}
+
+test("prepares and completes a build through the Ferrule service", async () => {
+  // Each attempt may run for up to six minutes, and the run may use every attempt of its budget.
+  test.setTimeout(1_500_000);
+  ({ buildId, buildArtifact, buildAttempt } = await prepareBuild(
+    scopes.first!,
+    caseRuns[0],
+  ));
 });
 
 interface PreviewRunView {
@@ -1569,3 +1627,22 @@ test("recovers retained work across a server restart and Ferrule service scaling
     scaleService(2);
   }
 });
+
+if (process.env.BRAID_ENDPOINT_ACCEPTANCE_RUN === "stage") {
+  test("builds the changed revision for the packaged endpoint rollback", async () => {
+    test.setTimeout(2_700_000);
+    const second = scopes.second!;
+    await openCatalog(revisionPath(second), revisionReady);
+    await deriveReports(page, second, true);
+    const evidence = await savePassingCase(second, "orderNumber");
+    const replacement = await prepareBuild(second, evidence);
+    expect(replacement.buildId).not.toBe(buildId);
+    expect(replacement.buildArtifact!.sha256).not.toBe(buildArtifact!.sha256);
+    // The stage re-reads both exact builds from PostgreSQL. Preserve revision
+    // order here rather than inferring it from UUID or completion time.
+    writeFileSync(
+      `${work}/endpoint-build-ids`,
+      `${buildId}\n${replacement.buildId}\n`,
+    );
+  });
+}

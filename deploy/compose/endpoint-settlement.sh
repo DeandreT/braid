@@ -12,15 +12,20 @@ runtime_containers() {
 
 # settle RUN REASON: prints each remaining runtime container's evidence, removes it and counts it.
 settle() {
-  local run=$1 reason=$2 container evidence
-  for container in $(runtime_containers "$run"); do
+  local run=$1 reason=$2 containers container evidence failed=0
+  containers=$(runtime_containers "$run") || return 1
+  for container in $containers; do
     evidence=$(docker inspect --format \
       '{{.Name}} {{.State.Status}} created={{.Created}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' \
       "$container") || evidence="$container (not inspectable)"
     printf 'Settled runtime container (%s): %s\n' "$reason" "$evidence" >&2
-    docker rm --force "$container" >/dev/null || return 1
-    settled=$((settled + 1))
+    if docker rm --force "$container" >/dev/null; then
+      settled=$((settled + 1))
+    else
+      failed=1
+    fi
   done
+  return "$failed"
 }
 
 # settlement_status: fails once any runtime container was removed manually.

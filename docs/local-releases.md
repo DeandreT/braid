@@ -108,6 +108,12 @@ host with no access to that publication cannot import a package on its own autho
 
 ### Multi-replica targets
 
+Migration 0049 introduced replica rosters and receipts. To use the current
+release tools with an installation at 0049, run the release's full `migrate`
+job first. The restricted writers cannot read migration history and must
+refuse a missing audit journal, even on a genuine older installation. See
+[audit log admission](audit-log.md#retained-events) and [rollout order](consuming-a-release.md#jobs-and-rollout-order).
+
 Use `register-replica-target` instead of `register-release-target` for a serving
 pool. Supply the same target arguments and set `BRAID_REPLICA_VERIFIERS` to the
 comma-separated lowercase SHA-256 hashes of 1–32 distinct random 32-byte replica

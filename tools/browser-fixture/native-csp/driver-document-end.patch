@@ -1,0 +1,236 @@
+diff --git a/packages/playwright-core/src/server/browser.ts b/packages/playwright-core/src/server/browser.ts
+index b244689..3e5d67b 100644
+--- a/packages/playwright-core/src/server/browser.ts
++++ b/packages/playwright-core/src/server/browser.ts
+@@ -31,6 +31,7 @@ import { TargetClosedError } from './errors';
+ 
+ import type * as types from './types';
+ import type { ProxySettings } from './types';
++import type { BraidCloseDisposition } from '@utils/braidDocumentEnd';
+ import type { RecentLogsCollector } from '@utils/debugLogger';
+ import type * as channels from './channels';
+ import type { ChildProcess } from 'child_process';
+@@ -39,6 +40,7 @@ import type { Progress } from './progress';
+ import type * as playwright from '../..';
+ 
+ export interface BrowserProcess {
++  readCloseDisposition?: () => BraidCloseDisposition;
+   onclose?: ((exitCode: number | null, signal: string | null) => void);
+   process?: ChildProcess;
+   kill(): Promise<void>;
+diff --git a/packages/playwright-core/src/server/browserType.ts b/packages/playwright-core/src/server/browserType.ts
+index 42360d9..6173ecf 100644
+--- a/packages/playwright-core/src/server/browserType.ts
++++ b/packages/playwright-core/src/server/browserType.ts
+@@ -211,7 +211,7 @@ export abstract class BrowserType extends SdkObject {
+     let transport: ConnectionTransport | undefined = undefined;
+     let browserProcess: BrowserProcess | undefined = undefined;
+     const exitPromise = new ManualPromise();
+-    const { launchedProcess, gracefullyClose, kill } = await progress.race(launchProcess({
++    const { launchedProcess, gracefullyClose, kill, readCloseDisposition } = await progress.race(launchProcess({
+       command: prepared.executable,
+       args: prepared.browserArguments,
+       env: this.amendEnvironment(env, prepared.userDataDir, isPersistent, options),
+@@ -258,6 +258,7 @@ export abstract class BrowserType extends SdkObject {
+     browserProcess = {
+       onclose: undefined,
+       process: launchedProcess,
++      readCloseDisposition,
+       close: () => closeOrKill((options as any).__testHookBrowserCloseTimeout || DEFAULT_PLAYWRIGHT_TIMEOUT),
+       kill
+     };
+diff --git a/packages/playwright-core/src/server/chromium/chromium.ts b/packages/playwright-core/src/server/chromium/chromium.ts
+index 53ea8b5..bdc6a86 100644
+--- a/packages/playwright-core/src/server/chromium/chromium.ts
++++ b/packages/playwright-core/src/server/chromium/chromium.ts
+@@ -24,7 +24,7 @@ import { wrapInASCIIBox } from '@utils/ascii';
+ import { isChromiumChannelName, defaultUserDataDirForChannel } from '@utils/chromiumChannels';
+ import { RecentLogsCollector } from '@utils/debugLogger';
+ import { removeFolders } from '@utils/fileUtils';
+-import { gracefullyCloseSet } from '@utils/processLauncher';
++import { envArrayToObject, gracefullyCloseSet } from '@utils/processLauncher';
+ import { debugMode } from '@utils/debug';
+ import { headersArrayToObject, headersObjectToArray } from '@isomorphic/headers';
+ import { fetchData } from '../utils';
+@@ -365,6 +365,11 @@ export class Chromium extends BrowserType {
+       chromeArguments.push('about:blank');
+     else
+       chromeArguments.push('--no-startup-window');
++    // Only the explicitly opted-in, nonpersistent paired launch gets this
++    // switch. Never derive it from the driver's own environment.
++    if (!isPersistent && options.executablePath && options.chromiumSandbox === true &&
++        options.env && envArrayToObject(options.env).BRAID_CSP_PRODUCER_JOURNAL === '1')
++      chromeArguments.push('--braid-csp-producer-journal');
+     return chromeArguments;
+   }
+ 
+diff --git a/packages/utils/braidDocumentEnd.ts b/packages/utils/braidDocumentEnd.ts
+new file mode 100644
+index 0000000..81893ec
+--- /dev/null
++++ b/packages/utils/braidDocumentEnd.ts
+@@ -0,0 +1,73 @@
++// Only the launch-owned stderr is observed. readline would accept a final
++// fragment as a line; its log events are not evidence for this transport.
++const marker = 'BRAID_DOCUMENT_END_V1';
++const lineLength = marker.length + 1 + 128;
++
++export type BraidCloseDisposition = {
++  gracefulCalls: number;
++  forced: boolean;
++  terminalStatus: 'pending' | 'absent' | 'valid' | 'invalid';
++  terminalSignature: string | null;
++};
++
++export class BraidDocumentEndReader {
++  private _line = '';
++  private _overlong = false;
++  private _startedDuringClose = false;
++  private _signature: string | null = null;
++  private _status: BraidCloseDisposition['terminalStatus'] = 'pending';
++
++  push(chunk: Buffer, ordinaryClose: boolean) {
++    if (this._status !== 'pending' || !Buffer.isBuffer(chunk))
++      return this.fail();
++    for (let offset = 0; offset < chunk.length;) {
++      const part = chunk.subarray(offset, offset + lineLength);
++      const newline = part.indexOf(10);
++      const end = newline === -1 ? part.length : newline;
++      if (!this._line.length)
++        this._startedDuringClose = ordinaryClose;
++      // Bounded overlap detects a terminal word even inside a long diagnostic.
++      // It cannot authenticate there, but neither is it clean absence.
++      const text = this._line + part.toString('latin1', 0, end);
++      const documentWord = /BRAID_D/i.test(text);
++      this._overlong ||= text.length > lineLength;
++      if (this._overlong && documentWord)
++        return this.fail();
++      this._line = text.slice(-lineLength);
++      offset += end;
++      if (newline === -1)
++        continue;
++      ++offset;
++      // Also reject a shortened marker, with or without the rest of the record.
++      const prefix = this._line.trim().split(/\s/, 1)[0].toUpperCase();
++      if (!this._overlong && (documentWord || (prefix && marker.startsWith(prefix)))) {
++        const match = /^BRAID_DOCUMENT_END_V1 ([0-9a-f]{128})$/.exec(this._line);
++        if (!this._startedDuringClose || !ordinaryClose || this._signature !== null || !match)
++          return this.fail();
++        this._signature = match[1];
++      }
++      this._line = '';
++      this._overlong = false;
++    }
++  }
++
++  end(ordinaryClose: boolean) {
++    if (this._status !== 'pending' || !ordinaryClose || this._line.length)
++      return this.fail();
++    this._status = this._signature === null ? 'absent' : 'valid';
++  }
++
++  close() {
++    if (this._status === 'pending') // Stream or process closed without EOF.
++      this.fail();
++  }
++
++  fail() {
++    this._signature = null;
++    this._status = 'invalid';
++  }
++
++  read() {
++    return { terminalStatus: this._status, terminalSignature: this._status === 'valid' ? this._signature : null };
++  }
++}
+diff --git a/packages/utils/index.ts b/packages/utils/index.ts
+index 8c06239..3483ee4 100644
+--- a/packages/utils/index.ts
++++ b/packages/utils/index.ts
+@@ -15,6 +15,7 @@
+  */
+ 
+ export * from './ascii';
++export { BraidDocumentEndReader } from './braidDocumentEnd';
+ export * from './chromiumChannels';
+ export * from './comparators';
+ export * from './crypto';
+diff --git a/packages/utils/processLauncher.ts b/packages/utils/processLauncher.ts
+index 14a982d..5ed7c99 100644
+--- a/packages/utils/processLauncher.ts
++++ b/packages/utils/processLauncher.ts
+@@ -20,9 +20,11 @@ import fs from 'fs';
+ import * as readline from 'readline';
+ 
+ import { removeFolders } from './fileUtils';
++import { BraidDocumentEndReader } from './braidDocumentEnd';
+ import { isUnderTest } from './debug';
+ import { processExit } from '../playwright-core/src/bootstrap';
+ 
++import type { BraidCloseDisposition } from './braidDocumentEnd';
+ import type { SpawnOptions } from 'child_process';
+ 
+ export type LaunchProcessOptions = {
+@@ -47,6 +49,7 @@ export type LaunchProcessOptions = {
+ 
+ type LaunchResult = {
+   launchedProcess: childProcess.ChildProcess,
++  readCloseDisposition: () => BraidCloseDisposition,
+   gracefullyClose: () => Promise<void>,
+   kill: () => Promise<void>,
+ };
+@@ -177,7 +180,17 @@ export async function launchProcess(options: LaunchProcessOptions): Promise<Laun
+     options.log(`[pid=${spawnedProcess.pid}][out] ` + data);
+   });
+ 
++  let gracefulCalls = 0;
++  let forced = false;
++  const terminal = new BraidDocumentEndReader();
++  const ordinaryClose = () => gracefulCalls === 1 && !forced;
++  spawnedProcess.stderr!.on('data', (chunk: Buffer) => terminal.push(chunk, ordinaryClose()));
++  spawnedProcess.stderr!.once('end', () => terminal.end(ordinaryClose()));
++  spawnedProcess.stderr!.once('close', () => terminal.close());
++  spawnedProcess.stderr!.on('error', () => terminal.fail());
+   const stderr = readline.createInterface({ input: spawnedProcess.stderr! });
++  // readline forwards input errors to its own EventEmitter, too.
++  stderr.on('error', () => terminal.fail());
+   stderr.on('line', (data: string) => {
+     options.log(`[pid=${spawnedProcess.pid}][err] ` + data);
+   });
+@@ -186,6 +199,7 @@ export async function launchProcess(options: LaunchProcessOptions): Promise<Laun
+   let fulfillCleanup = () => {};
+   const waitForCleanup = new Promise<void>(f => fulfillCleanup = f);
+   spawnedProcess.once('close', (exitCode, signal) => {
++    terminal.close();
+     options.log(`[pid=${spawnedProcess.pid}] <process did exit: exitCode=${exitCode}, signal=${signal}>`);
+     processClosed = true;
+     gracefullyCloseSet.delete(gracefullyClose);
+@@ -208,6 +222,7 @@ export async function launchProcess(options: LaunchProcessOptions): Promise<Laun
+ 
+   let gracefullyClosing = false;
+   async function gracefullyClose(): Promise<void> {
++    ++gracefulCalls;
+     // We keep listeners until we are done, to handle 'exit' and 'SIGINT' while
+     // asynchronously closing to prevent zombie processes. This might introduce
+     // reentrancy to this function, for example user sends SIGINT second time.
+@@ -227,6 +242,8 @@ export async function launchProcess(options: LaunchProcessOptions): Promise<Laun
+ 
+   // This method has to be sync to be used in the 'exit' event handler.
+   function killProcess() {
++    forced = true;
++    terminal.fail();
+     gracefullyCloseSet.delete(gracefullyClose);
+     killSet.delete(killProcessAndCleanup);
+     removeProcessHandlersIfNeeded();
+@@ -266,7 +283,10 @@ export async function launchProcess(options: LaunchProcessOptions): Promise<Laun
+     return waitForCleanup;
+   }
+ 
+-  return { launchedProcess: spawnedProcess, gracefullyClose, kill: killAndWait };
++  return {
++    launchedProcess: spawnedProcess, gracefullyClose, kill: killAndWait,
++    readCloseDisposition: () => ({ gracefulCalls, forced, ...terminal.read() }),
++  };
+ }
+ 
+ export function killProcessTree(pid: number) {

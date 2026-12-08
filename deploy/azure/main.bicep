@@ -39,8 +39,20 @@ param customDomainCertificateId string = ''
 @description('Deploy the application and its jobs. Requires the images in the registry and the Key Vault secrets.')
 param deployApplication bool = false
 
-@description('Image tag of the braid and braid-edge repositories in the registry.')
+@description('Fallback image tag for application repositories without an explicit image reference.')
 param imageTag string = ''
+
+@description('Session server and operator-job image in this registry. Use repository@sha256:<digest> for an immutable deployment.')
+param serverImage string = 'braid:${imageTag}'
+
+@description('Same-replica edge image in this registry.')
+param edgeImage string = 'braid-edge:${imageTag}'
+
+@description('Native work host image in this registry.')
+param workerImage string = 'braid-worker:${imageTag}'
+
+@description('Mapping endpoint and release-job image in this registry. Set repository@sha256:<digest> for an immutable deployment.')
+param mappingEndpointImage string = 'braid-mapping-endpoint:${imageTag}'
 
 @description('Enable conditional mapping metadata edits.')
 param enableMetadataEdits bool = true
@@ -367,7 +379,8 @@ module application 'modules/application.bicep' = if (deployApplication && featur
     identityId: identity.id
     identityClientId: identity.properties.clientId
     registryServer: registry.outputs.loginServer
-    imageTag: imageTag
+    serverImage: serverImage
+    edgeImage: edgeImage
     vaultUri: vault.outputs.uri
     databaseHost: database.outputs.host
     postgresAdministratorLogin: postgresAdministratorLogin
@@ -410,7 +423,7 @@ module worker 'modules/worker.bicep' = if (workerEnabled) {
     workerIdentityId: workerIdentity.id
     workerIdentityClientId: workerIdentity.properties.clientId
     registryServer: registry.outputs.loginServer
-    image: 'braid-worker:${imageTag}'
+    image: workerImage
     vaultUri: vault.outputs.uri
     ferruleRunner: ferruleRunner == 'sessions' ? 'sessions' : 'service'
     ferruleServiceUrl: ferruleService.?outputs.url ?? ''
@@ -447,8 +460,8 @@ module mappingEndpoint 'modules/mapping-endpoint.bicep' = if (mappingEndpointsEn
     environmentName: environment.outputs.name
     identityId: identity.id
     registryServer: registry.outputs.loginServer
-    endpointImage: 'braid-mapping-endpoint:${imageTag}'
-    braidImage: 'braid:${imageTag}'
+    endpointImage: mappingEndpointImage
+    braidImage: serverImage
     vaultUri: vault.outputs.uri
     organizationId: organizationId
     endpoints: mappingEndpoints

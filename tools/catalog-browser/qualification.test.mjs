@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -13,13 +16,16 @@ import {
   main,
   pairFrom,
   requestFrom,
+  requireNativeCutoff,
   sandboxLaunchOptions,
   snapshotMount,
+  verifyReleasedOwner,
 } from "./qualify-native-csp.mjs";
 import { CatalogGenerations, runOnce } from "./qualification-generations.mjs";
+import { assertDiagnosticRefusal } from "./packaged-runner.mjs";
 
 const exactOrigin = "http://127.0.0.1:45921";
-const pairPath = "/inputs/pair/pair.json";
+const pairPath = resolve("inputs", "pair", "pair.json");
 const sha = (input) => createHash("sha256").update(input).digest("hex");
 const pin = "a".repeat(64);
 const args = [
@@ -49,35 +55,172 @@ test("explicit command stays off by default, rejects overrides and does not star
   });
   assert.equal(proc.status, 1);
   assert.match(proc.stderr, /explicit --qualify required/);
-  let reads = 0;
-  const inspect = () => {
-    reads++;
-  };
-  assert.throws(() => main([], inspect), /disabled/);
-  assert.throws(() => main([...args, "--retries", "1"], inspect), /unexpected/);
+  assert.throws(() => main([]), /disabled/);
+  assert.throws(() => main([...args, "--retries", "1"]), /unexpected/);
+  assert.throws(() => main([...args, "--adapter", "/adapter"]), /unexpected/);
+  assert.throws(() => main([...args, "--driver", "/stock"]), /unexpected/);
+  assert.throws(() => main([...args, "--origin", exactOrigin]), /duplicate/);
   assert.throws(
-    () => main([...args, "--adapter", "/adapter"], inspect),
-    /unexpected/,
-  );
-  assert.throws(
-    () => main([...args, "--driver", "/stock"], inspect),
-    /unexpected/,
-  );
-  assert.throws(
-    () => main([...args, "--origin", exactOrigin], inspect),
-    /duplicate/,
-  );
-  assert.equal(reads, 0);
-  assert.throws(
-    () => main(args, inspect),
+    requireNativeCutoff,
     /native generation and browser-wide cutoff adapter is unavailable/,
   );
-  assert.equal(reads, 1);
   assert.deepEqual(requestFrom(args), {
     record: pairPath,
     pin,
     origin: exactOrigin,
   });
+});
+
+test("the refusal diagnostic needs its own explicit command, immutable pair, origin and released owner pin", () => {
+  const diagnostic = ["--diagnose-owners", ...args.slice(1)];
+  assert.throws(
+    () => requestFrom(diagnostic),
+    /requires the SHA-256 of the released catalog owner/,
+  );
+  assert.throws(
+    () => requestFrom([...args, "--owner-release-sha256", pin]),
+    /unexpected/,
+  );
+  assert.throws(
+    () => requestFrom([...diagnostic, "--owner-release-sha256", "1"]),
+    /requires the SHA-256/,
+  );
+  const input = [...diagnostic, "--owner-release-sha256", pin];
+  assert.deepEqual(requestFrom(input), {
+    record: pairPath,
+    pin,
+    origin: exactOrigin,
+    ownerReleaseSha256: pin,
+  });
+  for (const key of [
+    "--driver",
+    "--adapter",
+    "--collect",
+    "--retries",
+    "--operator",
+  ]) {
+    assert.throws(() => requestFrom([...input, key, "1"]), /unexpected/);
+  }
+  assert.throws(requireNativeCutoff, /unsupported/);
+});
+
+test(
+  "the packaged Playwright worker and independent child cleanup controls pass",
+  { timeout: 125_000 },
+  () => {
+    const app = fileURLToPath(new URL("../../apps/web/", import.meta.url));
+    const cli = createRequire(join(app, "package.json")).resolve(
+      "@playwright/test/cli",
+    );
+    const output = mkdtempSync(
+      join(realpathSync(tmpdir()), "catalog-worker-control-"),
+    );
+    try {
+      const result = spawnSync(
+        process.versions.bun ? process.execPath : "bun",
+        [
+          cli,
+          "test",
+          "--config",
+          "../../tools/catalog-browser/fixtures/playwright.config.ts",
+          "--reporter=json",
+          "--output",
+          output,
+        ],
+        { cwd: app, encoding: "utf8", timeout: 115_000 },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const { stats } = JSON.parse(result.stdout);
+      assert.ok(
+        stats.expected === 8 &&
+          !stats.skipped &&
+          !stats.unexpected &&
+          !stats.flaky,
+        "all packaged worker controls must actually run once",
+      );
+    } finally {
+      rmSync(output, { recursive: true, force: true });
+    }
+  },
+);
+
+test("the diagnostic release pin binds the existing config, exact operator and all release decisions", () => {
+  const config = Buffer.from("private config control");
+  const operator = readFileSync(new URL("./operator.mjs", import.meta.url));
+  const accepted = {
+    schemaVersion: "braid.catalog-browser-release.v1",
+    released: true,
+    configurationSha256: sha(config),
+    operatorSha256: sha(operator),
+    sourceAndPublicationsAccepted: true,
+    outerObserversAccepted: true,
+  };
+  const bytes = Buffer.from(JSON.stringify(accepted));
+  verifyReleasedOwner(bytes, sha(bytes), config, operator);
+  assert.throws(
+    () => verifyReleasedOwner(bytes, pin, config, operator),
+    /pin differs/,
+  );
+  for (const [cfg, op] of [
+    [operator, operator],
+    [config, config],
+  ])
+    assert.throws(
+      () => verifyReleasedOwner(bytes, sha(bytes), cfg, op),
+      /differs/,
+    );
+  for (const key of [
+    "released",
+    "sourceAndPublicationsAccepted",
+    "outerObserversAccepted",
+  ]) {
+    const held = Buffer.from(JSON.stringify({ ...accepted, [key]: false }));
+    assert.throws(
+      () => verifyReleasedOwner(held, sha(held), config, operator),
+      /held/,
+    );
+  }
+  assert.throws(requireNativeCutoff, /unsupported/);
+});
+
+test("diagnostic head checks require the same two contexts, actual refused frame and no clean browser ticket", () => {
+  const frame = "A".repeat(32),
+    reason = "promise-job-ownership-unavailable";
+  const rows = [
+    "enroll:2:complete-cutoff",
+    "prepare-context:2",
+    "context-gone:2",
+    "verify-context:2",
+    "enroll:3:complete-cutoff",
+    `birth:3:frame:${frame}:-`,
+    `script-enrollment-refused:${frame}:${reason}`,
+    `refuse:${reason}`,
+    `host-gone:${frame}`,
+    "context-gone:3",
+  ];
+  const journal = rows.map((row, i) => `${i + 1}:${row}\n`).join("");
+  const check = (text, prefix = text) =>
+    assertDiagnosticRefusal(
+      { journal: text, reason, contextReady: false },
+      2,
+      3,
+      frame,
+      prefix,
+    );
+  check(journal);
+  for (const [from, to] of [
+    ["enroll:3:complete-cutoff", "enroll:3:native-csp-observations"],
+    ["verify-context:2", "verify-context:3"],
+    ["context-gone:3", "context-gone:4"],
+    ["host-gone:" + frame, "host-gone:" + "B".repeat(32)],
+    ["birth:3:", "birth:2:"],
+    ["refuse:" + reason, "refuse:other"],
+  ])
+    assert.throws(() => check(journal.replace(from, to)));
+  assert.throws(() => check(journal.slice(0, -1), journal));
+  assert.throws(() => check(journal + "11:prepare-browser\n"));
+  assert.throws(requireNativeCutoff, /unsupported/);
 });
 
 test("reachable offline loopback and canonical product origin are mandatory", () => {
@@ -872,9 +1015,9 @@ function knownFence(candidate) {
     origins: [
       {
         ...candidate.origins[0],
-        produced: 3,
-        dispatched: 2,
-        acknowledged: 1,
+        produced: knownPrefix.length + 2,
+        dispatched: knownPrefix.length + 1,
+        acknowledged: knownPrefix.length,
       },
     ],
     remaining: { ...emptyWork, producers: 1, dispatches: 1, receipts: 1 },
@@ -896,9 +1039,9 @@ function withTeardownReceipts(
     settlements: [
       {
         ...proof.settlements[0],
-        produced: 4,
-        dispatched: 4,
-        acknowledged: 4,
+        produced: knownPrefix.length + receipts.length,
+        dispatched: knownPrefix.length + receipts.length,
+        acknowledged: knownPrefix.length + receipts.length,
       },
       ...proof.settlements.slice(1),
     ],
@@ -1262,9 +1405,9 @@ test("a valid prefix cannot replace the retained finalized head", async () => {
           settlements: [
             {
               ...full.settlements[0],
-              produced: 3,
-              dispatched: 3,
-              acknowledged: 3,
+              produced: knownPrefix.length + rows.length,
+              dispatched: knownPrefix.length + rows.length,
+              acknowledged: knownPrefix.length + rows.length,
             },
           ],
         };
@@ -1404,6 +1547,51 @@ test("the next context can extend the retired context's journal but cannot count
       await lane.prepareBrowserEnd();
     }
     assert.equal(closed, true);
+  }
+});
+
+test("disjoint context retirements must account for the shared prefix exactly once", async () => {
+  const first = journalRows(["context-a"]);
+  const rows = [
+    ...first,
+    ...journalRows(["context-b"], journalCheckpoint(first[0]), {
+      originId: "source-p2",
+      generationId: "p2",
+    }),
+  ];
+  for (const acknowledged of [0, 1, 2]) {
+    const { lane } = control({
+      prepare(reply) {
+        const count = reply.contextId === contextB ? acknowledged : 1;
+        return {
+          ...reply,
+          receiptCheckpoint: journalCheckpoint(rows.at(-1)),
+          origins: reply.origins.map((origin) => ({
+            ...origin,
+            produced: count,
+            dispatched: count,
+            acknowledged: count,
+          })),
+        };
+      },
+      authenticate: retainedJournal(rows),
+    });
+    await enrollPrimary(lane);
+    await lane.enrollContext(contextB);
+    await lane.enroll(otherContextPage);
+    await lane.closeContext(contextA, noOp);
+    let closes = 0;
+    const result = lane.closeContext(contextB, () => closes++);
+    if (acknowledged === 2) {
+      await assert.rejects(result, /cannot cover retired and selected/);
+      await assert.rejects(lane.prepareBrowserEnd(), /not available/);
+    } else {
+      await result;
+      if (acknowledged === 0)
+        await assert.rejects(lane.prepareBrowserEnd(), /unaccounted receipts/);
+      else await lane.prepareBrowserEnd();
+    }
+    assert.equal(closes, 1);
   }
 });
 
