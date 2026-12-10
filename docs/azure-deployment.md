@@ -392,10 +392,17 @@ private endpoint whose DNS zone is linked to it, and its IP access lists must ad
 
 Each entry of `mappingEndpoints` deploys the [mapping endpoint](mapping-endpoint.md) for one
 registered release target as the internal-only container app `<name>-<endpoint name>`. The
-environment ingress terminates TLS and forwards plain HTTP (`platformIngress`), so callers
-reach `https://<app>.internal.<environment domain>` from the virtual network only; deployment
-output `mappingEndpointOrigins` lists the origins. The endpoints require `ferruleRunner =
-service`: each executes its target's compiled artifacts through the Ferrule service's execute
+environment ingress terminates TLS and forwards plain HTTP (`platformIngress`).
+The template sets `ingress.external: false`, so the HTTPS origin listed in
+`mappingEndpointOrigins` is [directly reachable only from the same Container Apps environment](https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview#external-and-internal-ingress).
+Sharing the VNet is not enough. A caller outside the environment, including a
+Logic App, needs a separately configured private bridge into the environment or
+an explicitly scoped private ingress route for synchronous HTTP calls. The
+template provides neither. The optional [Service Bus trigger](#triggers) is an
+asynchronous alternative; enqueueing does not return the mapping response.
+
+The endpoints require `ferruleRunner = service`: each executes its target's compiled
+artifacts through the Ferrule service's execute
 profile, which the deployment then enables, with its own client certificate
 `braid-ferrule-endpoint-client`, which the service admits by `ferruleServiceEndpointClientCertificateSha256`.
 No endpoint needs Docker.
