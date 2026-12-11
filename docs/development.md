@@ -219,6 +219,21 @@ The root install uses `bun.lock` for the frontend workspace; the generator uses
 `tools/contracts-generator/bun.lock`. A frozen install fails on a manifest/lockfile
 mismatch rather than rewriting the lockfile.
 
+The normal frontend, contract, test, and release commands use the Bun version in
+`.bun-version` without system Node.js, npm, or npx. Angular CLI still builds and
+serves the UI, and Playwright still drives real browsers. The pure web checks in
+`bun run --cwd apps/web check:chat-types` run directly in Bun, including the
+shared return-path vectors.
+
+The separate experimental native CSP workflow (#5) is an exception:
+`bun run test:catalog-native-csp` invokes its admission coordinator with
+`/usr/bin/node`. That coordinator checks the source-built Playwright pair before
+starting the pinned Bun worker. The [native CSP fixture](../tools/browser-fixture/native-csp/README.md)
+also has Node-based controls and uses npm and Node for the upstream Playwright
+source build. Those commands retain their existing admission and refusal behavior.
+The source-only `bun run check:catalog-native-csp` uses Bun and does not require
+that external toolchain.
+
 The root scripts run Angular in its workspace, `apps/web`, where `angular.json`
 lives. Use the scripts rather than running `ng` at the repository root.
 

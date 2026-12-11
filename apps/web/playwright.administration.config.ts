@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests",
-  testMatch: ["administration.spec.ts", "return-path.spec.ts"],
+  testMatch: ["administration.spec.ts"],
   fullyParallel: false,
   workers: 1,
   retries: 0,

@@ -1,6 +1,6 @@
 import "@angular/compiler";
 import { signal, type DestroyRef } from "@angular/core";
-import { expect, test } from "@playwright/test";
+import { expect, test } from "bun:test";
 import { hasChatUnsentWork } from "../src/chat/chat-unsent-work";
 import { UnsentWork } from "../src/workbench/unsent-work";
 

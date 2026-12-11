@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "bun:test";
 import { isReturnPath } from "../src/auth/return-path";
 import { mappingUpdateQuestion } from "../src/chat/mapping-update-question";
 import {
@@ -81,7 +81,11 @@ test("Update carries the actual selected edit without depending on retained mode
 });
 
 test("durable save statuses never infer a success from a pending, malformed or foreign receipt", () => {
-  const pending = { requestId: id, status: "pending", write: null };
+  const pending = {
+    requestId: id,
+    status: "pending" as const,
+    write: null,
+  };
   expect(mappingWriteReceipts({ receipts: [pending] }, org)).toEqual([pending]);
   expect(
     mappingWriteReceipts({ receipts: [{ ...pending, status: "saved" }] }, org),

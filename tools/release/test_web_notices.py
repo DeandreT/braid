@@ -22,7 +22,6 @@ class Links(HTMLParser):
 
 
 class WebNoticesTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node") or shutil.which("bun"), "requires JS runtime")
     def test_packaged_page_links_to_the_exact_archive_and_existing_static_notices(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -36,8 +35,8 @@ class WebNoticesTest(unittest.TestCase):
             url = "https://sources.example.org/braid/v1.2.3/src.tgz?type=tar&build=final"
             for args in ([], ["v1.2.3", url], ["v1.2.3", "javascript:alert(1)"]):
                 shutil.copyfile(ROOT / "apps/web/public/licenses.html", web / "licenses.html")
-                p = subprocess.run([shutil.which("node") or shutil.which("bun"),
-                                    ROOT / "apps/web/tools/package-notices.mjs", *args], cwd=root, capture_output=True)
+                p = subprocess.run(["bun", ROOT / "apps/web/tools/package-notices.mjs", *args],
+                                   cwd=root, capture_output=True)
                 if args and args[1] != url:
                     self.assertNotEqual(0, p.returncode)
                     continue
