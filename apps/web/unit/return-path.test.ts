@@ -1,5 +1,4 @@
-import { readFileSync } from "node:fs";
-import { test, expect } from "@playwright/test";
+import { test, expect } from "bun:test";
 import {
   defaultReturnPath,
   isReturnPath,
@@ -9,12 +8,9 @@ import {
 } from "../src/auth/return-path";
 
 // The server's rule (Braid.Identity.BrowserReturnPath) is tested against the same vectors.
-const vectors = JSON.parse(
-  readFileSync(
-    new URL("../../../contracts/browser-return-paths.json", import.meta.url),
-    "utf8",
-  ),
-) as {
+const vectors = (await Bun.file(
+  new URL("../../../contracts/browser-return-paths.json", import.meta.url),
+).json()) as {
   valid: string[];
   invalid: string[];
   bounds: { maximumReturnLength: number; maximumPathLength: number };

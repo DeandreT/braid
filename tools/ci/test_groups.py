@@ -13,7 +13,7 @@ from pathlib import Path
 # Includes test/helper/attribute initializers, linked probe sources, production
 # dependencies and build inputs. A changed source needs a classification audit,
 # not an automatic fingerprint refresh. See test-groups.md.
-AUDITED_SOURCE_SHA256 = "f78b89bceb1b3dcd941d6bf0f724f92b9bd9c77b6f5631459b58b019b56c0d21"
+AUDITED_SOURCE_SHA256 = "f07d59ab088438bcddfa1cf23f9eb13d773b0e027778f18cd99b6f18c3f71582"
 
 GROUP_CLASSES = {
     "fast": """

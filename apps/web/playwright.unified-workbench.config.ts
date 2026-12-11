@@ -15,7 +15,6 @@ export default defineConfig({
     "chat-presentation.spec.ts",
     "browser-auth-controls.spec.ts",
     "sign-in-entry.spec.ts",
-    "return-path.spec.ts",
     "catalog-search.spec.ts",
     "search-return-path.spec.ts",
     "administration.spec.ts",

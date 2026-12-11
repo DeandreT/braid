@@ -5,7 +5,6 @@ export default defineConfig({
   testMatch: [
     "**/shell.spec.ts",
     "**/browser-auth-controls.spec.ts",
-    "**/return-path.spec.ts",
     "**/sign-in-entry.spec.ts",
     "**/revision-chat.spec.ts",
     "**/revision-preview.spec.ts",

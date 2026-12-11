@@ -61,5 +61,6 @@ can leave individual OCI images in the registry; a version tag on an image
 is not a completed product release. Consume the
 [signed release manifest](../../docs/consuming-a-release.md).
 
-Run `python3 -m unittest discover -s tools/release -p 'test_*.py'` for the
-offline checks; `build_image.py` itself performs real registry writes.
+With the Bun version in `.bun-version` on `PATH`, run
+`python3 -m unittest discover -s tools/release -p 'test_*.py'` for the offline
+checks. `build_image.py` itself performs real registry writes.

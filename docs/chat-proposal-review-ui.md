@@ -60,7 +60,7 @@ failure and never a synthetic empty-success response or direct-save fallback.
 ## Local verification
 
 Use Bun 1.4.5, `bun install --frozen-lockfile --ignore-scripts`, the project checks
-and production build. Pure tests are in `mapping-proposal-types.spec.ts`;
+and production build. Pure tests are in `apps/web/unit/mapping-proposal-types.test.ts`;
 browser tests are in `chat-proposal-review.spec.ts` and `chat-mapping-writes.spec.ts`.
 
 The browser lane uses actual headless Chromium through

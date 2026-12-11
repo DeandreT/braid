@@ -1,5 +1,5 @@
 // Run after the production Angular build, from the repository root.
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 const base = "apps/web/dist/braid";
@@ -13,13 +13,17 @@ const items = [
   ["3rdpartylicenses.txt", "JavaScript bundle notices"],
 ];
 
-await copyFile("LICENSE", join(web, "LICENSE.txt"));
-await copyFile(
-  join(base, "3rdpartylicenses.txt"),
+await Bun.write(join(web, "LICENSE.txt"), Bun.file("LICENSE"), {
+  createPath: false,
+});
+await Bun.write(
   join(web, "3rdpartylicenses.txt"),
+  Bun.file(join(base, "3rdpartylicenses.txt")),
+  { createPath: false },
 );
 for (const [path] of items) {
-  if (!(await readFile(join(web, path))).length)
+  const notice = await stat(join(web, path));
+  if (!notice.isFile() || notice.size === 0)
     throw new Error(`Missing notice: ${path}`);
 }
 let section = `<ul>${items.map(([path, label]) => `<li><a href="${path}">${label}</a></li>`).join("")}</ul>`;
@@ -37,10 +41,11 @@ if (version || archive) {
   section += `<p><a href="${href}">Download corresponding source for braid ${version}</a> (compressed tar archive).</p>`;
 }
 const page = join(web, "licenses.html");
-const html = await readFile(page, "utf8");
+const html = await Bun.file(page).text();
 if (!html.includes("<!-- release-assets -->"))
   throw new Error("No release asset insertion point");
-await writeFile(
+await Bun.write(
   page,
   html.replace("<!-- release-assets -->", () => section),
+  { createPath: false },
 );

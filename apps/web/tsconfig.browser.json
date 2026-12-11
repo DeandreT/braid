@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": true, "types": ["node"] },
+  "compilerOptions": { "noEmit": true, "types": ["node", "bun"] },
   "include": [
     "playwright.usage.config.ts",
     "tests/ai-usage.spec.ts",
@@ -12,7 +12,7 @@
     "tests/automation.spec.ts",
     "playwright.search-return-path.config.ts",
     "tests/search-return-path.spec.ts",
-    "tests/return-path.spec.ts",
+    "unit/*.test.ts",
     "playwright.workbench.config.ts",
     "playwright.workbench-model.config.ts",
     "tests/workbench*.ts",
@@ -33,7 +33,6 @@
     "playwright.creation-library.config.ts",
     "tests/creation-library.spec.ts",
     "playwright.chat-real.config.ts",
-    "playwright.workspace-chat-node.config.ts",
     "tests/workspace-chat*.ts",
     "tests/chat-presentation.spec.ts",
     "tests/chat-ui.fixture.ts",

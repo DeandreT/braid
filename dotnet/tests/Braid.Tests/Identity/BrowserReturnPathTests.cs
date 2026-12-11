@@ -5,7 +5,7 @@ namespace Braid.Tests;
 
 public sealed class BrowserReturnPathTests
 {
-    // The Angular sign-in page reads the same vectors (apps/web/tests/return-path.spec.ts).
+    // The Angular sign-in page reads the same vectors (apps/web/unit/return-path.test.ts).
     private static readonly JsonElement Vectors = JsonDocument.Parse(
         File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Contracts", "browser-return-paths.json"))).RootElement;
 

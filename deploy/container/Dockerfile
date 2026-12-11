@@ -38,9 +38,9 @@ ARG BRAID_VERSION=""
 ARG BRAID_SOURCE_ARCHIVE=""
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 NG_BUILD_MAX_WORKERS=2
 WORKDIR /src
-COPY package.json bun.lock bunfig.toml ./
+COPY .bun-version package.json bun.lock bunfig.toml ./
 COPY apps/web/package.json apps/web/package.json
-RUN bun install --frozen-lockfile
+RUN test "$(bun --version)" = "$(cat .bun-version)" && bun install --frozen-lockfile
 COPY apps/web apps/web
 COPY LICENSE LICENSE
 COPY --from=edit-assets /package/edit apps/web/public/edit
