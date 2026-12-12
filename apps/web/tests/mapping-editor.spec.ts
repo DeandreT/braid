@@ -110,6 +110,7 @@ async function editorFixture(page: Page, extra?: Extra) {
           ...state.draft,
           version: String(state.writes),
           operationCount: state.operations.operations.length,
+          checkpoint: null,
         };
         return route.fulfill({
           json: { outcome: "succeeded", draft: state.draft },
@@ -146,6 +147,186 @@ async function applyExactValue(page: Page) {
     .click();
   return field;
 }
+
+test("Check issues focuses the checked version, invalidates on edit and returns by keyboard at 360px", async ({
+  page,
+}) => {
+  const { state, scope } = await editorFixture(page, async (path, request) => {
+    const first = state.draft.version === "1";
+    const totalIssueCount = first ? 3 : 0;
+    if (path === "/previews")
+      return {
+        status: 201,
+        json: {
+          outcome: "created",
+          run: {
+            runId: "60000000-0000-4000-8000-000000000001",
+            state: "queued",
+            outcome: null,
+            outputs: [],
+          },
+        },
+      };
+    if (path === "/checkpoints") {
+      expect(request.postDataJSON()).toEqual({ version: state.draft.version });
+      state.draft.checkpoint = {
+        version: state.draft.version,
+        nativeByteCount: state.draft.base.nativeByteCount,
+        nativeDigest: state.draft.base.nativeDigest,
+        isValid: !first,
+        totalIssueCount,
+      };
+      return { json: { outcome: "succeeded", draft: state.draft } };
+    }
+    if (path === "/checkpoints/current/validation")
+      return {
+        json: {
+          status: first ? "invalidMapping" : "succeeded",
+          isValid: !first,
+          provenance: null,
+          totalIssueCount,
+          emittedIssueCount: first ? 1 : 0,
+          truncated: first,
+          diagnostics: first
+            ? [
+                {
+                  severity: "error",
+                  message: "group-by key has no iterated source",
+                  code: "ferrule.validation",
+                  messageTruncated: false,
+                  location: "Root scope",
+                  locationTruncated: false,
+                },
+              ]
+            : [],
+        } satisfies components["schemas"]["ValidationReportV1"],
+      };
+    return undefined;
+  });
+  await page.goto(revisionPath(scope));
+  await page.getByRole("button", { name: "Edit mapping", exact: true }).click();
+  await applyExactValue(page);
+  const check = page.getByRole("button", { name: "Check issues" });
+  const title = page.getByRole("heading", { name: "Issues", exact: true });
+  const panel = page.getByRole("tabpanel", { name: "Issues" });
+  await expect(editor(page).getByRole("status")).toHaveText("Draft autosaved.");
+  await expect(check).toBeEnabled();
+  await check.focus();
+  await expect(check).toBeFocused();
+  await check.press("Enter");
+  await expect(title).toBeFocused();
+  await expect(title).toHaveAccessibleDescription(
+    /Draft v1.*3 issues.*List truncated/,
+  );
+  await expect(panel).toContainText("1 of 3 diagnostics shown");
+  await expect(panel).toContainText("group-by key has no iterated source");
+  await expect(editor(page).getByRole("status")).toContainText(
+    "Server checked draft v1 · 3 issues",
+  );
+  await page.keyboard.press("Escape");
+  await expect(check).toBeFocused();
+  await expect(panel).toBeHidden();
+
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.keyboard.press("Control+z");
+  const facts = page.locator("braid-mapping-editor .draft-facts");
+  await expect(facts).toContainText("Changes since last check");
+  await expect(facts).not.toContainText("Server checked");
+  await expect(facts).toContainText("Draft autosaved");
+  expect(state.writes).toBe(2);
+  await expect(facts).toContainText("Changes since last check");
+  await page.getByRole("tab", { name: "Issues" }).click();
+  await expect(panel).toContainText("Changes since last check");
+  await expect(panel).not.toContainText("group-by key");
+  await page.locator('[data-dock="output"]').click();
+  await page.getByText("Try a sample against this checkpoint").click();
+  await page.getByLabel("Primary sample (text)").fill('{"code":"A1"}');
+  await page.getByRole("button", { name: "Try sample", exact: true }).click();
+  await expect(facts).toContainText("Server checked draft v2");
+  await page.getByRole("tab", { name: "Issues" }).click();
+  await expect(panel).toContainText("Run Check issues to load the diagnostics");
+  await expect(panel).not.toContainText("group-by key");
+  await check.press("Enter");
+  await expect(title).toBeFocused();
+  await expect(title).toHaveAccessibleDescription(/Draft v2.*0 issues/);
+  await expect(panel).toContainText("0 of 0 diagnostics shown · Complete list");
+  await expect(panel).not.toContainText("List truncated");
+  await expect(facts).not.toContainText("Changes since last check");
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.getByRole("button", { name: "Back to work" }).press("Enter");
+  await expect(check).toBeFocused();
+  await expect(panel).toBeHidden();
+  await check.press("Enter");
+  await expect(title).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(check).toBeFocused();
+});
+
+test("a checkpoint replaced in another tab cannot label the open draft", async ({
+  page,
+}) => {
+  const { state, scope } = await editorFixture(page, async (path) => {
+    if (path === "/checkpoints") {
+      state.draft.checkpoint = {
+        version: "0",
+        nativeByteCount: state.draft.base.nativeByteCount,
+        nativeDigest: state.draft.base.nativeDigest,
+        isValid: true,
+        totalIssueCount: 0,
+      };
+      return { json: { outcome: "succeeded", draft: state.draft } };
+    }
+    if (path === "/checkpoints/current/validation") {
+      state.draft.version = "1";
+      state.draft.checkpoint!.version = "1";
+      return {
+        json: {
+          status: "succeeded",
+          isValid: true,
+          provenance: null,
+          totalIssueCount: 0,
+          emittedIssueCount: 0,
+          truncated: false,
+          diagnostics: [],
+        },
+      };
+    }
+    return undefined;
+  });
+  await page.goto(revisionPath(scope));
+  await page.getByRole("button", { name: "Edit mapping", exact: true }).click();
+  const check = page.getByRole("button", { name: "Check issues" });
+  await expect(check).toBeEnabled();
+  await check.press("Enter");
+  await expect(editor(page).getByRole("alert")).toContainText("another tab");
+  await expect(page.getByText(/Server checked draft/)).toHaveCount(0);
+  await expect(page.getByRole("tabpanel", { name: "Issues" })).toBeHidden();
+});
+
+test("a Viewer cannot open the editor when editing is enabled", async ({
+  page,
+}) => {
+  await syntheticCatalog(page, {
+    "/api/v1/catalog/context": {
+      ...synthetic.context,
+      features: { ...synthetic.context.features, edit: true },
+    },
+  });
+  await page.goto(revisionPath(synthetic.revision.scope));
+  await expect(
+    page.getByRole("heading", { name: synthetic.mapping.name, exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Edit mapping", exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Check issues" })).toHaveCount(
+    0,
+  );
+});
 
 test("real edit wasm: keyboard mapping, exact values, autosave, undo and accessible layout", async ({
   page,

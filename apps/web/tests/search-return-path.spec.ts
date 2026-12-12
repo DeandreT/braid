@@ -1,5 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
 import { controlledData, P } from "./revision-reports-controlled.fixture";
+import {
+  organizationContext,
+  organizationContextPath,
+} from "./organization-context.fixture";
 import { catalogApi, projectPath, mappingPath } from "./catalog.fixture";
 import type { SessionAuthStatus } from "../src/auth/browser-session-types";
 
@@ -66,9 +70,26 @@ async function fixture(page: Page, initiallyAuthenticated: boolean) {
       return route.fulfill({
         json: { status: "ok", service: "braid-api", apiVersion: "v1" },
       });
-    if (path === "/api/v1/catalog/context")
+    if (path === "/api/v1/organizations")
+      return route.fulfill({
+        json: {
+          schemaVersion: "braid.organizations.v1",
+          organizations: [
+            {
+              organizationId: context.allowedOrganizationId,
+              name: context.organizationName,
+            },
+          ],
+          nextCursor: null,
+        },
+      });
+    const qualified =
+      path === organizationContextPath(context.allowedOrganizationId);
+    if (qualified || path === "/api/v1/catalog/context")
       return contextAvailable
-        ? route.fulfill({ json: context })
+        ? route.fulfill({
+            json: qualified ? organizationContext(context) : context,
+          })
         : route.fulfill({ status: 503, json: { code: "unavailable" } });
     if (path === "/api/v1/catalog/interchange")
       return route.fulfill({ json: { enabled: false } });

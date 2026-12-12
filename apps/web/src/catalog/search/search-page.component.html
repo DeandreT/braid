@@ -1,0 +1,189 @@
+<section
+  class="catalog-page catalog-search-page"
+  aria-labelledby="search-heading"
+>
+  <h1 id="search-heading">Search catalog</h1>
+  <p>
+    Find a project, mapping, saved version, or field or rule in a saved report.
+  </p>
+  <form
+    class="catalog-search-form"
+    (submit)="$event.preventDefault(); search(queryInput.value)"
+  >
+    <label for="catalog-query">Search text</label>
+    <input
+      id="catalog-query"
+      #queryInput
+      type="search"
+      autocomplete="off"
+      spellcheck="false"
+      [value]="query()"
+      maxlength="256"
+      required
+    />
+    <button class="catalog-button catalog-button-primary" type="submit">
+      Search
+    </button>
+  </form>
+  <div class="search-layout">
+    <div>
+      @if (query()) {
+        @if (page(); as result) {
+          <h2>Search results</h2>
+          <p role="status">
+            {{ result.hits.length }} result{{
+              result.hits.length === 1 ? "" : "s"
+            }}
+            on this page for “{{ result.query }}”
+            @if (selected()) {
+              · Showing {{ visible().length }} {{ selected() }} result{{
+                visible().length === 1 ? "" : "s"
+              }}
+            }
+          </p>
+          @if (result.hits.length === 0) {
+            <p>No matching resources you can read.</p>
+          } @else {
+            <div
+              class="filters"
+              role="group"
+              aria-label="Result kinds on this page"
+            >
+              <button
+                type="button"
+                [attr.aria-pressed]="selected() === null"
+                (click)="selected.set(null)"
+              >
+                All <span>{{ result.hits.length }}</span>
+              </button>
+              @for (filter of filters(); track filter.kind) {
+                <button
+                  type="button"
+                  [attr.aria-pressed]="selected() === filter.kind"
+                  (click)="selected.set(filter.kind)"
+                >
+                  {{ filter.kind }}s <span>{{ filter.count }}</span>
+                </button>
+              }
+            </div>
+            <ol class="catalog-search-results">
+              @for (hit of visible(); track hit) {
+                @let link = resultLink(hit);
+                @let version = result.versions.get(link);
+                <li [class.mapping]="hit.kind === 'mapping'">
+                  <div class="result-copy">
+                    <span class="search-kind">{{ hit.kind }}</span>
+                    <h3 [id]="'hit-' + $index">
+                      @for (part of parts(hit.title); track $index) {
+                        @if (part.highlight) {
+                          <mark>{{ part.text }}</mark>
+                        } @else {
+                          <span>{{ part.text }}</span>
+                        }
+                      }
+                    </h3>
+                    @if (hit.description.text) {
+                      <p>
+                        @for (part of parts(hit.description); track $index) {
+                          @if (part.highlight) {
+                            <mark>{{ part.text }}</mark>
+                          } @else {
+                            <span>{{ part.text }}</span>
+                          }
+                        }
+                      </p>
+                    }
+                  </div>
+                  <div class="destination">
+                    @if (hit.kind === "project" || version) {
+                      <a
+                        class="catalog-button"
+                        [class.catalog-button-primary]="hit.kind === 'mapping'"
+                        [attr.aria-describedby]="'hit-' + $index"
+                        [routerLink]="link"
+                        [queryParams]="
+                          hit.projectionDerivationId
+                            ? {
+                                projectionDerivationId:
+                                  hit.projectionDerivationId,
+                              }
+                            : {}
+                        "
+                        [fragment]="
+                          hit.resourceId
+                            ? hit.kind + ':' + hit.resourceId
+                            : undefined
+                        "
+                      >
+                        {{
+                          version ? "Open Version " + version : "Open project"
+                        }}
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M4 12h16m-7-7 7 7-7 7" />
+                        </svg>
+                      </a>
+                    } @else {
+                      {{
+                        version === null
+                          ? "Version unavailable"
+                          : "Loading version…"
+                      }}
+                    }
+                  </div>
+                </li>
+              }
+            </ol>
+          }
+          @if (result.nextCursor || cursor()) {
+            <nav aria-label="Search pages">
+              @if (result.nextCursor) {
+                <a
+                  class="catalog-page-link"
+                  [routerLink]="[]"
+                  [queryParams]="{ q: query(), cursor: result.nextCursor }"
+                  >Next page</a
+                >
+              }
+              @if (cursor()) {
+                <a
+                  class="catalog-page-link"
+                  [routerLink]="[]"
+                  [queryParams]="{ q: query() }"
+                  >First page</a
+                >
+              }
+            </nav>
+          }
+        } @else {
+          @if (read.state().kind === "unavailable") {
+            <p>
+              Search may still be indexing saved reports, or the catalog may be
+              unavailable. Retry continues a bounded indexing batch; incomplete
+              results are never shown.
+            </p>
+          }
+          <braid-catalog-status
+            [kind]="read.state().kind"
+            (retry)="read.retry()"
+          />
+        }
+      }
+    </div>
+    <aside aria-labelledby="scope-heading">
+      <h2 id="scope-heading">Search scope</h2>
+      <p>
+        Search shows resources you can read in
+        <strong>{{ organization() ?? "this workspace" }}</strong
+        >.
+      </p>
+      <dl>
+        <dt>Catalog metadata</dt>
+        <dd>Projects, mappings and revisions</dd>
+        <dt>Saved reports</dt>
+        <dd>Field and rule names and paths</dd>
+        <dt>Excluded</dt>
+        <dd>Sample payloads</dd>
+      </dl>
+    </aside>
+  </div>
+</section>

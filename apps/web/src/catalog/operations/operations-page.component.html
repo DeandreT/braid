@@ -11,11 +11,15 @@
     </button>
   }
   <div [hidden]="!presented()" [attr.inert]="presented() ? null : ''">
-    <form (ngSubmit)="load()">
-      <label>Target ID <input name="target" [(ngModel)]="target" /></label>
+    <form class="ops-query" (ngSubmit)="load()">
+      <label>Target ID <input name="target" [(ngModel)]="readTarget" /></label>
       <label
         >View
-        <select name="section" [(ngModel)]="section">
+        <select
+          name="section"
+          [ngModel]="section"
+          (ngModelChange)="changeSection($event)"
+        >
           <option value="targets">Targets</option>
           <option value="releases">Releases</option>
           <option value="history">Target history</option>
@@ -29,24 +33,26 @@
           <option value="deliveries">Trigger deliveries</option>
         </select></label
       >
-      <details>
-        <summary>Invocation filters</summary>
-        <label
-          >Since (ISO UTC)
-          <input
-            name="since"
-            [(ngModel)]="since"
-            placeholder="2026-10-24T00:00:00.0000000+00:00"
-        /></label>
-        <label
-          >Until (exclusive, ISO UTC) <input name="until" [(ngModel)]="until"
-        /></label>
-        <label
-          >Caller client ID <input name="caller" [(ngModel)]="caller"
-        /></label>
-        <label>Outcome <input name="outcome" [(ngModel)]="outcome" /></label>
-      </details>
       <button class="catalog-button" [disabled]="busy()">Refresh</button>
+      <details (input)="invalidateInspection()">
+        <summary>Invocation filters</summary>
+        <div class="ops-filters">
+          <label
+            >Since (ISO UTC)
+            <input
+              name="since"
+              [(ngModel)]="since"
+              placeholder="2026-10-24T00:00:00.0000000+00:00"
+          /></label>
+          <label
+            >Until (exclusive, ISO UTC) <input name="until" [(ngModel)]="until"
+          /></label>
+          <label
+            >Caller client ID <input name="caller" [(ngModel)]="caller"
+          /></label>
+          <label>Outcome <input name="outcome" [(ngModel)]="outcome" /></label>
+        </div>
+      </details>
     </form>
     <p role="status">{{ message() }}</p>
     @if (busy()) {
@@ -61,16 +67,20 @@
       </dl>
     }
     @if (data(); as page) {
-      @if (page.items.length) {
+      @if (section === "invocations" && page.items.length) {
+        <braid-invocation-inspector [items]="page.items" />
+      } @else if (page.items.length) {
         <div class="braid-table-wrap ops-table">
           <table class="braid-table" aria-label="Operations records">
             <thead>
               <tr>
+                @if (page.items[0].kind === "target") {
+                  <th scope="col">Target actions</th>
+                }
                 @for (key of columns(page.items); track key) {
                   <th scope="col">{{ columnLabel(key) }}</th>
                 }
                 @if (
-                  page.items[0].kind === "target" ||
                   page.items[0].kind === "delivery" ||
                   page.items[0].kind === "trigger"
                 ) {
@@ -81,15 +91,24 @@
             <tbody>
               @for (row of page.items; track $index) {
                 <tr>
+                  @if (row.kind === "target") {
+                    <td>
+                      <div class="target-actions">
+                        <button
+                          class="catalog-button"
+                          [disabled]="busy()"
+                          (click)="inspect(row.target_id)"
+                        >
+                          View invocations
+                        </button>
+                        <button class="catalog-button" (click)="select(row)">
+                          Operate this target
+                        </button>
+                      </div>
+                    </td>
+                  }
                   @for (key of columns(page.items); track key) {
                     <td class="catalog-code">{{ cell(row, key) }}</td>
-                  }
-                  @if (row.kind === "target") {
-                    <td class="braid-table-actions">
-                      <button class="catalog-button" (click)="select(row)">
-                        Operate this target
-                      </button>
-                    </td>
                   }
                   @if (row.kind === "trigger") {
                     <td>
@@ -135,7 +154,11 @@
         </button>
       }
     }
-    <section class="ops-change" aria-labelledby="ops-change-title">
+    <section
+      class="ops-change"
+      [hidden]="section === 'invocations'"
+      aria-labelledby="ops-change-title"
+    >
       <h2 id="ops-change-title">Change target</h2>
       @if (target) {
         <p class="ops-selected">

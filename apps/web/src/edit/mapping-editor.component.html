@@ -1,19 +1,43 @@
 @if (admitted()) {
   <braid-workbench-frame
+    #editorFrame
     [viewOptions]="['mapping']"
     [inspector]="inspector"
     [dock]="dock"
     [commands]="commands()"
     (command)="command($event)"
     dockContext="Private draft"
+    dismissibleDock="diagnostics"
   >
     <div workbench-context class="editor-toolbar">
       <h1>Editing {{ mapping().name }}</h1>
-      <braid-status-chip [status]="status()" />
-      <span
-        >Private draft · based on version
-        {{ draft()?.base?.sequence ?? revision().sequence }}</span
+      <div class="draft-facts">
+        <strong>
+          Private draft · based on Version
+          {{ draft()?.base?.sequence ?? revision().sequence }}
+        </strong>
+        <braid-status-chip [status]="status()" />
+        @if (view()) {
+          <braid-status-chip [status]="checkStatus()" />
+        }
+      </div>
+      <button
+        #checkButton
+        class="check-button"
+        type="button"
+        aria-controls="wb-dock-panel"
+        [disabled]="busy() || conflict() || !view()"
+        (click)="checkpoint(checkButton)"
       >
+        <span aria-hidden="true">✓</span> Check issues
+      </button>
+      <button
+        type="button"
+        [disabled]="busy() || conflict() || !view()"
+        (click)="checkpoint('compare')"
+      >
+        Compare with base
+      </button>
       <button
         type="button"
         [disabled]="busy() || savePending() || !view()?.canUndo || conflict()"
@@ -30,20 +54,6 @@
       </button>
       <button
         type="button"
-        [disabled]="busy() || conflict() || !view()"
-        (click)="checkpoint()"
-      >
-        Check issues
-      </button>
-      <button
-        type="button"
-        [disabled]="busy() || conflict() || !view()"
-        (click)="checkpoint(true)"
-      >
-        Compare with base
-      </button>
-      <button
-        type="button"
         [disabled]="
           busy() || conflict() || !view()?.operations?.operations?.length
         "
@@ -51,7 +61,12 @@
       >
         Save new version
       </button>
-      <button type="button" [disabled]="busy()" (click)="close()">
+      <button
+        class="back-button"
+        type="button"
+        [disabled]="busy()"
+        (click)="close()"
+      >
         Back to saved version
       </button>
     </div>
@@ -115,6 +130,15 @@
         </button>
       }
     </section>
+    @if (view(); as local) {
+      <span workbench-status>
+        {{ draft()?.operationCount }} autosaved
+        {{ draft()?.operationCount === 1 ? "operation" : "operations" }} ·
+        {{ local.validation.totalIssueCount }} local validation
+        {{ local.validation.totalIssueCount === 1 ? "issue" : "issues" }}
+        (provisional)
+      </span>
+    }
   </braid-workbench-frame>
 
   <ng-template #inspector>
@@ -249,12 +273,78 @@
   </ng-template>
 
   <ng-template #dock>
+    @if (workbench.selection().dock === "diagnostics") {
+      <section class="draft-issues" aria-labelledby="edit-issues-title">
+        <header>
+          <h2
+            id="edit-issues-title"
+            tabindex="-1"
+            aria-describedby="edit-checkpoint"
+          >
+            Issues
+          </h2>
+          @if (!editorFrame.focusedTray()) {
+            <button type="button" (click)="editorFrame.closeTray()">
+              Back to work
+            </button>
+          }
+        </header>
+        <p
+          id="edit-checkpoint"
+          [class.stale]="changedSinceCheck()"
+          [attr.aria-live]="editorFrame.focusedTray() ? 'polite' : null"
+        >
+          @if (checked(); as check) {
+            Authoritative checkpoint · Draft v{{ check.version }} · Based on
+            Version {{ draft()?.base?.sequence }} · {{ check.totalIssueCount }}
+            {{ check.totalIssueCount === 1 ? "issue" : "issues" }}
+            @if (validation()?.truncated) {
+              · List truncated
+            }
+          } @else if (conflict()) {
+            Resolve the draft conflict before checking again.
+          } @else if (changedSinceCheck()) {
+            Changes since last check. Run Check issues to validate this draft.
+          } @else {
+            No current server check. Run Check issues to validate this draft.
+          }
+        </p>
+        @if (checked() && validation(); as report) {
+          @if (report.diagnostics.length) {
+            <ul aria-label="Authoritative checkpoint diagnostics">
+              @for (issue of report.diagnostics; track $index) {
+                <li>
+                  <span class="severity" [attr.data-severity]="issue.severity">
+                    {{ issue.severity }}
+                  </span>
+                  <strong
+                    >{{ issue.message
+                    }}{{ issue.messageTruncated ? "…" : "" }}</strong
+                  >
+                  @if (issue.location) {
+                    <span
+                      >{{ issue.location
+                      }}{{ issue.locationTruncated ? "…" : "" }}</span
+                    >
+                  }
+                  <code>{{ issue.code }}</code>
+                </li>
+              }
+            </ul>
+          }
+          <p class="diagnostic-count">
+            {{ report.diagnostics.length }} of {{ report.totalIssueCount }}
+            diagnostics shown ·
+            {{ report.truncated ? "List truncated" : "Complete list" }}. Draft
+            validation does not run a saved regression test.
+          </p>
+        } @else if (checked()) {
+          <p>Run Check issues to load the diagnostics.</p>
+        }
+      </section>
+    }
     <section aria-label="Draft checkpoint and changes">
       <h2>Draft changes</h2>
-      <p>
-        {{ draft()?.operationCount ?? 0 }} autosaved operations ·
-        {{ view()?.validation?.totalIssueCount ?? 0 }} local validation issues
-      </p>
       <p>
         The local view is provisional. Check issues, compare, preview and save
         use a sandboxed server worker.
@@ -425,28 +515,6 @@
             }
           }
         </details>
-      }
-      @if (draft()?.checkpoint; as checkpoint) {
-        <p>
-          Authoritative checkpoint version {{ checkpoint.version }}:
-          {{ checkpoint.totalIssueCount }} issues.
-        </p>
-      }
-      @if (validation(); as validation) {
-        <h3>Authoritative checkpoint issues</h3>
-        <ul>
-          @for (issue of validation.diagnostics; track $index) {
-            <li>
-              {{ issue.severity }} · {{ issue.code }}: {{ issue.message }}
-            </li>
-          }
-        </ul>
-        @if (validation.truncated) {
-          <p>
-            The issue list is truncated; total issues:
-            {{ validation.totalIssueCount }}.
-          </p>
-        }
       }
       @if (comparison(); as comparison) {
         <h3>Compared with exact base</h3>

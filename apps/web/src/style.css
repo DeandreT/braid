@@ -762,6 +762,10 @@ footer {
   .workspace-shell.app-workbench .brand-name {
     display: inline;
   }
+  .workspace-shell.app-workbench braid-organization-switcher {
+    order: 5;
+    flex: 0 0 100%;
+  }
   .workspace-shell .workspace-organization {
     order: 5;
     flex-basis: 100%;
@@ -772,6 +776,7 @@ footer {
     flex-wrap: wrap;
     gap: 4px 10px;
     align-items: baseline;
+    overflow-wrap: anywhere;
   }
   .workspace-shell.app-workbench .workspace-menu,
   .workspace-shell.app-workbench .app-header #workspace-chat-toggle,

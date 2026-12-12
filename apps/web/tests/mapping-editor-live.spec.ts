@@ -50,12 +50,23 @@ test("actual draft edit, reload, checkpoint, semantic diff, preview, save and ex
   await page.reload();
   await open(page);
   await expect(editor(page)).toContainText("Map field");
-  await editor(page)
-    .getByRole("button", { name: "Check issues", exact: true })
-    .click();
+  const check = editor(page).getByRole("button", {
+    name: "Check issues",
+    exact: true,
+  });
+  await check.press("Enter");
   await expect(editor(page).getByRole("status")).toContainText(
     "Worker checkpoint:",
   );
+  const issues = editor(page).getByRole("tabpanel", { name: "Issues" });
+  await expect(issues).toBeVisible();
+  const heading = issues.getByRole("heading", { name: "Issues", exact: true });
+  await expect(heading).toBeFocused();
+  await expect(heading).toHaveAccessibleDescription(/Draft v\d+.*\d+ issues?/);
+  await page.keyboard.press("Escape");
+  await expect(check).toBeFocused();
+  await expect(issues).toBeHidden();
+  await editor(page).getByRole("tab", { name: "Diff", exact: true }).click();
   await editor(page)
     .getByRole("button", { name: "Compare with base", exact: true })
     .click();

@@ -1,0 +1,33 @@
+.ops-query {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+.ops-query details {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.ops-query summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.ops-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.ops-filters label {
+  min-width: 0;
+}
+.target-actions {
+  display: grid;
+  gap: 6px;
+  width: max-content;
+}
+.target-actions button:first-child {
+  color: var(--text-accent);
+  border-color: var(--accent);
+}

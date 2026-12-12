@@ -17,6 +17,7 @@ import { CatalogContextStore } from "../catalog-context";
 import { OrganizationSelection } from "../organization-selection";
 import { BrowserSessionState } from "../../auth/browser-session-state";
 import { UnsentWork } from "../../workbench/unsent-work";
+import { InvocationInspectorComponent } from "./invocation-inspector.component";
 import {
   catalogOwner,
   isCatalogId,
@@ -48,9 +49,9 @@ const pilotFields = [
 ] as const;
 @Component({
   selector: "braid-operations-page",
-  imports: [FormsModule, RouterLink],
+  imports: [FormsModule, RouterLink, InvocationInspectorComponent],
   templateUrl: "./operations-page.component.html",
-  styleUrl: "../catalog.css",
+  styleUrls: ["../catalog.css", "./operations-page.component.css"],
   host: { "(input)": "draftChanged()", "(change)": "draftChanged()" },
 })
 export class OperationsPageComponent {
@@ -98,6 +99,8 @@ export class OperationsPageComponent {
       : null;
   });
   section = "targets";
+  inspectionTarget = "";
+  private readRevision = 0;
   target = "";
   since = "";
   until = "";
@@ -158,12 +161,46 @@ export class OperationsPageComponent {
     });
   }
 
+  // Inspecting a different target must never retarget a reviewed action.
+  get readTarget(): string {
+    return this.section === "invocations" ? this.inspectionTarget : this.target;
+  }
+
+  set readTarget(value: string) {
+    if (this.section === "invocations") this.inspectionTarget = value;
+    else this.target = value;
+    this.invalidateInspection();
+  }
+
+  changeSection(section: string, target = this.target): void {
+    if (section === "invocations") this.inspectionTarget = target;
+    if (section === "invocations" || this.section === "invocations") {
+      this.readRevision++;
+      this.data.set(null);
+      this.summary.set(null);
+    }
+    this.section = section;
+  }
+
+  inspect(target: string): void {
+    if (this.busy() || !isCatalogId(target)) return;
+    this.changeSection("invocations", target);
+    this.load();
+  }
+
+  invalidateInspection(): void {
+    if (this.section !== "invocations") return;
+    this.readRevision++;
+    this.data.set(null);
+  }
+
   load(offset = 0, confirmAccess = false): void {
     const scope = this.scope;
     if (!scope || this.busy()) return;
     let section = confirmAccess ? "targets" : this.section;
-    let target = confirmAccess ? null : this.target || null;
-    if (section !== "targets" && !isCatalogId(this.target)) {
+    const revision = this.readRevision;
+    let target = confirmAccess ? null : this.readTarget || null;
+    if (section !== "targets" && !isCatalogId(this.readTarget)) {
       this.message.set("Select a target first.");
       return;
     }
@@ -211,7 +248,8 @@ export class OperationsPageComponent {
       )
       .subscribe({
         next: (value) => {
-          if (generation !== this.generation) return;
+          if (generation !== this.generation || revision !== this.readRevision)
+            return;
           if (section === "summary")
             this.summary.set(value as Record<string, unknown>);
           else if (
@@ -569,6 +607,7 @@ export class OperationsPageComponent {
     this.pending.set(null);
     this.pendingForm = null;
     this.target = "";
+    this.inspectionTarget = "";
     this.environment = "";
     this.environmentVersion = "";
     this.version = "";

@@ -1,6 +1,11 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
 import type { components } from "../src/api/generated";
 import { synthetic, syntheticCatalog, revisionPath } from "./catalog.fixture";
+import {
+  organizationContext,
+  organizationContextPath,
+  routeOrganizationContext,
+} from "./organization-context.fixture";
 
 type Definition = components["schemas"]["RegressionCasePutV1"];
 type Run = components["schemas"]["RegressionRunV1"];
@@ -680,7 +685,11 @@ test("viewer loads metadata without touching samples or run history", async ({
   await expect(
     panel(page).getByRole("button", { name: "Refresh run history" }),
   ).toHaveCount(0);
-  expect(fixture.reads).toBe(0);
+  expect([fixture.reads, fixture.historyReads, fixture.runReads]).toEqual([
+    0, 0, 0,
+  ]);
+  await expect(panel(page)).not.toContainText("9007199254740993");
+  await expect(panel(page).locator(".sides")).toHaveCount(0);
 });
 
 test("file publication preserves binary bytes and named inputs", async ({
@@ -769,20 +778,147 @@ test("lost run response can be recovered without submitting again", async ({
   expect(fixture.submissions).toHaveLength(1);
 });
 
-test("failed comparison displays a byte offset rather than a passing result", async ({
+test("a completed run shows its pinned case and the differing date without changing the baseline", async ({
   page,
 }) => {
   const fixture = new RegressionFixture();
   fixture.response = run("completed", "failed");
+  fixture.published.name = "ISO order date";
+  fixture.savedVersion = fixture.response.run.version = "2";
+  const prefix = '{\n  "city": "Montréal",\n  "orderDate": "';
+  const saved = Buffer.from(prefix + '2026-12-14"\n}');
+  const actual = Buffer.from(prefix + '12/14/2026"\n}');
+  fixture.published.expected[0].bytesBase64Url = saved.toString("base64url");
+  fixture.response.outputs![0].bytesBase64Url = actual.toString("base64url");
+  Object.assign(fixture.response.comparison!.differences[0], {
+    expectedBytes: saved.length,
+    actualBytes: actual.length,
+    firstDifferentByte: Buffer.byteLength(prefix),
+  });
   await fixture.install(page);
-  await panel(page)
-    .getByRole("button", { name: `Open run ${RUN}`, exact: true })
-    .click();
-  await expect(panel(page)).toContainText("Result differs from expected");
+  const open = panel(page).getByRole("button", { name: `Open run ${RUN}` });
+  await open.focus();
+  await page.keyboard.press("Enter");
+  const result = panel(page).getByRole("region", {
+    name: "Regression run result",
+    exact: true,
+  });
+  await expect(result).toContainText("Completed · Attempt 1 of 3");
+  await expect(result).toContainText("Result differs from expected");
+  await expect(result).toContainText("ISO order date · Version 2");
+  await expect(result).toContainText(
+    `Case v2 · Mapping v${synthetic.revision.sequence}`,
+  );
+  await expect(result).toContainText(RUN);
+  await result.getByText("Case and revision IDs", { exact: true }).click();
+  await expect(
+    result.getByText(scope.revisionId, { exact: true }),
+  ).toBeVisible();
+  await expect(result.getByText(CASE, { exact: true })).toBeVisible();
+  await expect(open).toHaveAttribute("aria-current", "true");
+  await expect(
+    panel(page).getByRole("button", { name: "Open ISO order date" }),
+  ).toHaveAttribute("aria-current", "true");
+  await expect(result).toContainText(
+    `First different byte: ${Buffer.byteLength(prefix)}`,
+  );
+  await expect(
+    result
+      .getByRole("region", { name: "Expected · saved result" })
+      .locator(".marked"),
+  ).toContainText('"orderDate": "2026-12-14"');
+  await expect(
+    result
+      .getByRole("region", { name: "Actual · selected run" })
+      .locator(".marked"),
+  ).toContainText('"orderDate": "12/14/2026"');
   await expect(
     panel(page).getByRole("cell", { name: "Bytes Differ", exact: true }),
   ).toBeVisible();
   await expect(panel(page)).not.toContainText("Matches expected result");
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(result.getByText(/First different byte:/)).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+  expect(fixture.publications).toEqual([]);
+  expect(fixture.submissions).toEqual([]);
+});
+
+test("a run cannot pass before its pinned evidence is available or after a failed case read", async ({
+  page,
+}) => {
+  const fixture = new RegressionFixture();
+  await fixture.install(page);
+  const held = await holdRead(
+    page,
+    `${root}/regression-cases/${CASE}/versions/1`,
+    () => ({
+      caseId: CASE,
+      version: "2",
+      revision: scope,
+      definition,
+    }),
+  );
+  try {
+    await panel(page)
+      .getByRole("button", { name: `Open run ${RUN}` })
+      .click();
+    await held.arrived;
+    await expect(panel(page)).not.toContainText("Matches expected result");
+    await expect(panel(page).getByText("View actual primary")).toHaveCount(0);
+  } finally {
+    held.release();
+  }
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "could not be verified",
+  );
+  await expect(panel(page)).not.toContainText("Matches expected result");
+  await expect(panel(page).locator(".sides")).toHaveCount(0);
+});
+
+test("refreshing a selected run drops a stale pass when the run identity changes", async ({
+  page,
+}) => {
+  const fixture = new RegressionFixture();
+  await fixture.install(page);
+  await panel(page)
+    .getByRole("button", { name: `Open run ${RUN}` })
+    .click();
+  await expect(panel(page)).toContainText("Matches expected result");
+  fixture.response.run.version = "2";
+  await panel(page).getByRole("button", { name: "Refresh result" }).click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "does not match the selected run",
+  );
+  await expect(panel(page)).not.toContainText("Matches expected result");
+  await expect(panel(page).locator(".sides")).toHaveCount(0);
+  expect(fixture.reads).toBe(1);
+});
+
+test("a metadata-only refresh removes private results and history access", async ({
+  page,
+}) => {
+  const fixture = new RegressionFixture();
+  await fixture.install(page);
+  await panel(page)
+    .getByRole("button", { name: `Open run ${RUN}` })
+    .click();
+  await expect(panel(page)).toContainText("Matches expected result");
+  fixture.capabilities.readSamples = fixture.capabilities.publishCases = false;
+  await panel(page)
+    .getByRole("button", { name: "Refresh test access" })
+    .click();
+  await expect(panel(page)).toContainText("Metadata only");
+  await expect(panel(page)).not.toContainText("9007199254740993");
+  await expect(panel(page)).not.toContainText("Matches expected result");
+  await expect(
+    panel(page).getByRole("button", { name: /^Open run/ }),
+  ).toHaveCount(0);
+  await expect(panel(page).locator(".sides")).toHaveCount(0);
+  expect([fixture.reads, fixture.historyReads, fixture.runReads]).toEqual([
+    1, 1, 1,
+  ]);
 });
 
 test("running case can be canceled without fabricating a comparison", async ({
@@ -824,6 +960,8 @@ test("output text is never interpreted as HTML", async ({ page }) => {
   await panel(page)
     .getByRole("button", { name: `Open run ${RUN}`, exact: true })
     .click();
+  await expect(panel(page)).toContainText("No confirmed comparison");
+  await expect(panel(page)).not.toContainText("Matches expected result");
   await panel(page)
     .getByRole("button", { name: "View actual primary", exact: true })
     .click();
@@ -1203,7 +1341,8 @@ test("a successful background refresh keeps the panel and its draft in place", a
   await enterDraft(page);
   const reread = page.waitForResponse(
     (response) =>
-      new URL(response.url()).pathname === "/api/v1/catalog/context",
+      new URL(response.url()).pathname ===
+      organizationContextPath(synthetic.org),
   );
   const revision = revisionRead(page);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -1254,10 +1393,15 @@ test("a run clicked during a routine refresh waits for the fresh context and sen
     exact: true,
   });
   const fresh = "synthetic-ui-only-fresh-token";
-  const held = await holdRead(page, "/api/v1/catalog/context", () => ({
-    ...synthetic.context,
-    requestToken: fresh,
-  }));
+  const held = await holdRead(
+    page,
+    organizationContextPath(synthetic.org),
+    () =>
+      organizationContext({
+        ...synthetic.context,
+        requestToken: fresh,
+      }),
+  );
   await page
     .getByRole("button", { name: "Refresh catalog", exact: true })
     .click();
@@ -1289,8 +1433,8 @@ test("a run sent before the page's own re-read finishes uses the fresh context's
   await fixture.install(page);
   await openCase(page);
   const fresh = "synthetic-ui-only-fresh-token";
-  await page.route(
-    "**/api/v1/catalog/context",
+  await routeOrganizationContext(
+    page,
     (route) =>
       route.fulfill({ json: { ...synthetic.context, requestToken: fresh } }),
     { times: 1 },
@@ -1400,7 +1544,7 @@ test("a confirmed owner change clears the unsent draft", async ({ page }) => {
   await fixture.install(page);
   await enterDraft(page);
   await failSessionCheck(page, "unavailable");
-  await page.route("**/api/v1/catalog/context", (route) =>
+  await routeOrganizationContext(page, (route) =>
     route.fulfill({
       json: {
         ...synthetic.context,

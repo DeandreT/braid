@@ -98,7 +98,7 @@ native dialect.
 3. Select **I reviewed this output and accept its exact bytes as the expected
    baseline.**
 4. Choose **Save preview as test case**.
-5. Open **Tests**, choose **Load regression cases**, and run the saved version.
+5. Open **Tests**, choose the saved case by name, then choose **Run saved version**.
 
 Saving verifies the output bytes and retains the preview's inputs, parameters,
 evaluation time, runtime and returned output dialect. It creates an explicit

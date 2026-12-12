@@ -121,6 +121,31 @@ export class MappingEditorComponent {
   readonly error = signal("");
   readonly comparison = signal<DraftComparison | null>(null);
   readonly validation = signal<DraftValidation | null>(null);
+  readonly changedSinceCheck = signal(false);
+  readonly checked = computed(() => {
+    const draft = this.draft();
+    const checkpoint = draft?.checkpoint;
+    return this.view() &&
+      !this.conflict() &&
+      !this.dirty() &&
+      !this.changedSinceCheck() &&
+      checkpoint &&
+      checkpoint.version === draft?.version
+      ? checkpoint
+      : null;
+  });
+  readonly checkStatus = computed<PresentedStatus>(() => {
+    const check = this.checked();
+    if (check)
+      return {
+        label: `Server checked draft v${check.version} · ${check.totalIssueCount} ${check.totalIssueCount === 1 ? "issue" : "issues"}`,
+        tone: "neutral",
+        icon: "",
+      };
+    return this.changedSinceCheck()
+      ? { label: "Changes since last check", tone: "attention", icon: "•" }
+      : { label: "No current server check", tone: "neutral", icon: "–" };
+  });
   readonly preview = signal<DraftPreview | null>(null);
   readonly previewRequest = signal<RetainedPreviewRequest | null>(null);
   readonly sampleText = signal("{}");
@@ -222,6 +247,7 @@ export class MappingEditorComponent {
     this.core.close();
     this.view.set(null);
     this.validation.set(null);
+    this.changedSinceCheck.set(false);
     this.comparison.set(null);
     this.preview.set(null);
     this.sampleOutput.set("");
@@ -259,6 +285,8 @@ export class MappingEditorComponent {
     this.core.close();
     this.view.set(null);
     this.validation.set(null);
+    this.changedSinceCheck.set(false);
+    this.message.set("Opening your private draft…");
     this.comparison.set(null);
     this.preview.set(null);
     this.sampleOutput.set("");
@@ -335,6 +363,7 @@ export class MappingEditorComponent {
       this.draft.set(draft);
       this.view.set(view);
       this.dirty.set(retained?.dirty ?? false);
+      this.changedSinceCheck.set(!!draft.checkpoint && this.dirty());
       this.saveKey = retained?.saveKey ?? draft.savingRequestId ?? null;
       this.previewRequest.set(
         retained?.previewRequest ??
@@ -489,6 +518,7 @@ export class MappingEditorComponent {
         view.operations.operations.length > before.length
       )
         this.redoOperations.pop();
+      if (this.checked()) this.changedSinceCheck.set(true);
       this.view.set(view);
       this.dirty.set(true);
       this.comparison.set(null);
@@ -566,46 +596,78 @@ export class MappingEditorComponent {
       this.pendingAutosave = null;
     }
   }
-  async checkpoint(diff = false): Promise<void> {
+  async checkpoint(action: HTMLButtonElement | "compare"): Promise<void> {
     await this.action(async () => {
+      const life = this.lifetime;
       await this.flush();
       const draft = this.draft();
-      if (!draft || this.conflict()) return;
-      const updated = await this.api.checkpoint(
-        this.context(),
-        this.mapping().scope,
-        draft,
-      );
+      if (life !== this.lifetime || !draft || this.conflict()) return;
+      const context = this.context();
+      const scope = this.mapping().scope;
+      const updated = await this.api.checkpoint(context, scope, draft);
+      if (life !== this.lifetime) return;
+      if (
+        updated.id !== draft.id ||
+        updated.version !== draft.version ||
+        updated.checkpoint?.version !== draft.version
+      )
+        throw new DraftError(412);
+      // Validation reads /current. A second tab can replace that checkpoint
+      // between the POST and GET; only publish a report bracketed by one version.
+      const report = await this.api.validation(context, scope, updated);
+      if (life !== this.lifetime) return;
+      const current = await this.api.read(context, scope, updated.id);
+      if (life !== this.lifetime) return;
+      if (
+        current.version !== updated.version ||
+        current.checkpoint?.version !== updated.version ||
+        report.totalIssueCount !== updated.checkpoint.totalIssueCount
+      )
+        throw new DraftError(412);
       this.draft.set(updated);
-      this.validation.set(
-        await this.api.validation(
-          this.context(),
-          this.mapping().scope,
-          updated,
-        ),
-      );
+      this.validation.set(report);
+      this.changedSinceCheck.set(false);
       this.message.set(
-        `Worker checkpoint: ${updated.checkpoint?.totalIssueCount ?? 0} validation issues.`,
+        `Worker checkpoint: ${this.checkStatus().label}.${report.truncated ? " List truncated." : ""}`,
       );
-      if (diff)
-        this.comparison.set(
-          await this.api.compare(this.context(), this.mapping().scope, updated),
-        );
+      if (action !== "compare") {
+        this.frame()?.selectDock("diagnostics", false, action);
+        this.focusAfterRender("#edit-issues-title");
+      } else {
+        const comparison = await this.api.compare(context, scope, updated);
+        if (life === this.lifetime) this.comparison.set(comparison);
+      }
     });
+  }
+  private async ensureCheckpoint(): Promise<Draft | null> {
+    const life = this.lifetime;
+    await this.flush();
+    const draft = this.draft();
+    if (life !== this.lifetime || !draft || this.conflict()) return null;
+    if (draft.checkpoint?.version === draft.version) return draft;
+    const updated = await this.api.checkpoint(
+      this.context(),
+      this.mapping().scope,
+      draft,
+    );
+    if (life !== this.lifetime) return null;
+    if (
+      this.draft() !== draft ||
+      this.dirty() ||
+      updated.id !== draft.id ||
+      updated.version !== draft.version ||
+      updated.checkpoint?.version !== draft.version
+    )
+      throw new DraftError(412);
+    this.validation.set(null);
+    this.draft.set(updated);
+    this.changedSinceCheck.set(false);
+    return updated;
   }
   async save(): Promise<void> {
     await this.action(async () => {
-      await this.flush();
-      let draft = this.draft();
-      if (!draft || this.conflict()) return;
-      if (!draft.checkpoint) {
-        draft = await this.api.checkpoint(
-          this.context(),
-          this.mapping().scope,
-          draft,
-        );
-        this.draft.set(draft);
-      }
+      const draft = await this.ensureCheckpoint();
+      if (!draft) return;
       this.saveKey ??= crypto.randomUUID();
       this.retain();
       let result: Awaited<ReturnType<DraftApi["save"]>>;
@@ -712,17 +774,8 @@ export class MappingEditorComponent {
         key: crypto.randomUUID(),
         body: this.sampleSubmission(),
       };
-      await this.flush();
-      let draft = this.draft();
-      if (!draft || this.conflict()) return;
-      if (!draft.checkpoint) {
-        draft = await this.api.checkpoint(
-          this.context(),
-          this.mapping().scope,
-          draft,
-        );
-        this.draft.set(draft);
-      }
+      const draft = await this.ensureCheckpoint();
+      if (!draft) return;
       this.previewRequest.set(request);
       this.retain();
       let result: Awaited<ReturnType<DraftApi["preview"]>>;
@@ -922,8 +975,11 @@ export class MappingEditorComponent {
     }
   }
   private fail(error: unknown): void {
-    if (error instanceof DraftError && error.status === 412)
+    if (error instanceof DraftError && error.status === 412) {
+      this.validation.set(null);
+      this.message.set("");
       this.conflict.set(true);
+    }
     const failure = error instanceof DraftError ? error.result?.failure : null;
     this.error.set(
       failure
