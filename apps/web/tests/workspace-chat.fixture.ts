@@ -167,6 +167,16 @@ export async function workspaceFixture(
           apiVersion: "v1",
         },
       });
+    if (path === "/api/v1/organizations")
+      return route.fulfill({
+        json: {
+          schemaVersion: "braid.organizations.v1",
+          organizations: [
+            { organizationId: org, name: data.context.organizationName },
+          ],
+          nextCursor: null,
+        },
+      });
     const scopedContext = path === organizationContextPath(org);
     if (path === "/api/v1/catalog/context" || scopedContext)
       return route.fulfill(

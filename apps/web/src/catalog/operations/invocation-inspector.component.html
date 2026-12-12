@@ -1,0 +1,156 @@
+@if (selected(); as item) {
+  <section class="detail" aria-labelledby="invocation-title">
+    <header>
+      <h2 id="invocation-title" #heading tabindex="-1">Invocation details</h2>
+      <span>Metadata only</span>
+    </header>
+    <div class="body">
+      <div class="result" [class.failed]="item.state === 'failed'">
+        <strong>{{ label(item.outcome ?? item.state) }}</strong>
+        @if (item.state === "failed") {
+          <p>No diagnostic message or payload is available in this record.</p>
+        }
+      </div>
+      <dl class="facts">
+        <div>
+          <dt>State</dt>
+          <dd>{{ item.state }}</dd>
+        </div>
+        <div>
+          <dt>Outcome code</dt>
+          <dd>
+            <code>{{ item.outcome ?? "Not recorded" }}</code>
+          </dd>
+        </div>
+        <div>
+          <dt>Started (UTC)</dt>
+          <dd>
+            {{ item.started_at | date: "yyyy-MM-dd HH:mm:ss.SSS" : "UTC" }}
+          </dd>
+        </div>
+        <div>
+          <dt>Finished (UTC)</dt>
+          <dd>
+            {{
+              (item.finished_at | date: "yyyy-MM-dd HH:mm:ss.SSS" : "UTC") ??
+                "Not recorded"
+            }}
+          </dd>
+        </div>
+        <div>
+          <dt>Attempt</dt>
+          <dd>{{ item.attempt }}</dd>
+        </div>
+        <div>
+          <dt>Latency</dt>
+          <dd>
+            {{
+              item.latency_ms === null
+                ? "Not recorded"
+                : item.latency_ms + " ms"
+            }}
+          </dd>
+        </div>
+        <div class="full">
+          <dt>Request ID</dt>
+          <dd>
+            <code>{{ item.request_id }}</code>
+          </dd>
+        </div>
+        <div class="full">
+          <dt>Release recorded for this invocation</dt>
+          <dd>
+            <code>{{ item.release_id ?? "Not recorded" }}</code>
+          </dd>
+        </div>
+      </dl>
+      <details>
+        <summary>Caller, sizes and replay metadata</summary>
+        <dl class="facts">
+          <div class="full">
+            <dt>Caller client ID</dt>
+            <dd>
+              <code>{{ item.caller_client_id }}</code>
+            </dd>
+          </div>
+          <div class="full">
+            <dt>Provider</dt>
+            <dd>{{ item.provider }}</dd>
+          </div>
+          <div class="full">
+            <dt>Tenant ID</dt>
+            <dd>
+              <code>{{ item.tenant_id }}</code>
+            </dd>
+          </div>
+          <div class="full">
+            <dt>Object ID</dt>
+            <dd>
+              <code>{{ item.object_id }}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Input bytes</dt>
+            <dd>{{ item.input_bytes ?? "Not recorded" }}</dd>
+          </div>
+          <div>
+            <dt>Output bytes</dt>
+            <dd>{{ item.output_bytes ?? "Not recorded" }}</dd>
+          </div>
+          <div>
+            <dt>Replay count</dt>
+            <dd>{{ item.replay_count ?? "Not recorded" }}</dd>
+          </div>
+          <div>
+            <dt>Replayed</dt>
+            <dd>
+              {{
+                item.replayed === null
+                  ? "Not recorded"
+                  : item.replayed
+                    ? "Yes"
+                    : "No"
+              }}
+            </dd>
+          </div>
+        </dl>
+      </details>
+      <button class="back" type="button" (click)="returnToList()">
+        Back to selected request
+      </button>
+    </div>
+  </section>
+  <section class="list" aria-labelledby="invocations-title">
+    <header>
+      <h2 id="invocations-title">Invocations</h2>
+      <span>{{ rows().length }} on this page · UTC</span>
+    </header>
+    @for (record of rows(); track $index) {
+      <button
+        #row
+        type="button"
+        [attr.aria-pressed]="record === item"
+        [attr.aria-label]="
+          'Request ' +
+          record.request_id +
+          ', ' +
+          label(record.outcome ?? record.state)
+        "
+        (click)="select($index)"
+      >
+        <span>{{ record.started_at | date: "MMM d, HH:mm:ss" : "UTC" }}</span>
+        <code
+          >{{ record.request_id.slice(0, 8) }}…{{
+            record.request_id.slice(-6)
+          }}</code
+        >
+        <strong [class.failed]="record.state === 'failed'">{{
+          label(record.outcome ?? record.state)
+        }}</strong>
+        <span>{{
+          record.latency_ms === null ? "—" : record.latency_ms + " ms"
+        }}</span>
+      </button>
+    }
+  </section>
+}

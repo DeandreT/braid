@@ -108,15 +108,9 @@
         <code>{{ capability.runtime.backendId }}</code>
       </p>
     </div>
-    @if (cases(); as page) {
-      @if (workbench()) {
-        <h3 class="regression-section-title">Saved cases</h3>
-        <div
-          class="regression-table regression-saved-table"
-          role="region"
-          aria-label="Saved regression cases"
-          tabindex="0"
-        >
+    <div class="review">
+      <div class="picker">
+        @if (cases(); as page) {
           <table class="wb-case-table" aria-label="Saved regression cases">
             <thead>
               <tr>
@@ -129,13 +123,10 @@
                     type="button"
                     (click)="caseAscending.set(!caseAscending())"
                   >
-                    Case {{ caseAscending() ? "↑" : "↓" }}
+                    Saved cases {{ caseAscending() ? "↑" : "↓" }}
                   </button>
+                  <span>{{ visibleCases().length }} on page</span>
                 </th>
-                <th>Version</th>
-                <th>Revision</th>
-                <th>Saved (UTC)</th>
-                <th>Action</th>
               </tr>
             </thead>
             <tbody>
@@ -146,91 +137,305 @@
                     selected()?.version === item.version
                   "
                 >
-                  <td>{{ item.name }}</td>
-                  <td>{{ item.version }}</td>
                   <td>
-                    {{
-                      item.revision.revisionId === revision().scope.revisionId
-                        ? "Pinned revision"
-                        : "Other revision"
-                    }}
-                  </td>
-                  <td>
+                    @if (capability.readSamples) {
+                      <button
+                        type="button"
+                        class="pick"
+                        [attr.aria-label]="'Open ' + item.name"
+                        [attr.aria-current]="
+                          selected()?.caseId === item.caseId &&
+                          selected()?.version === item.version
+                            ? 'true'
+                            : null
+                        "
+                        (click)="openCase(item.caseId, item.version)"
+                        [disabled]="busy() || !!pendingCase() || !!pendingRun()"
+                      >
+                        {{ item.name }} <span aria-hidden="true">›</span>
+                      </button>
+                    } @else {
+                      <strong>{{ item.name }}</strong> · Metadata only
+                    }
+                    <small>
+                      Case version {{ item.version }} ·
+                      @if (
+                        item.revision.revisionId === revision().scope.revisionId
+                      ) {
+                        Pinned to Version {{ revision().sequence }}
+                      } @else {
+                        Other revision {{ item.revision.revisionId }}
+                      }
+                    </small>
                     <braid-metadata-value
                       kind="time"
                       label="Test saved time"
                       [value]="item.createdAtUtc"
                     />
                   </td>
-                  <td>
-                    @if (capability.readSamples) {
-                      <button
-                        type="button"
-                        class="catalog-button"
-                        (click)="openCase(item.caseId, item.version)"
-                        [disabled]="busy() || !!pendingCase() || !!pendingRun()"
-                      >
-                        Open {{ item.name }}
-                      </button>
-                    } @else {
-                      Metadata only
-                    }
-                  </td>
                 </tr>
               } @empty {
                 <tr>
-                  <td colspan="5">No matching saved cases on this page.</td>
+                  <td>No matching saved cases on this page.</td>
                 </tr>
               }
             </tbody>
           </table>
-        </div>
-      } @else {
-        @if (!page.cases.length) {
-          <p>No saved test cases on this page.</p>
+          @if (page.nextCaseId) {
+            <button
+              class="catalog-button"
+              type="button"
+              (click)="loadCases(true)"
+              [disabled]="busy()"
+            >
+              Next cases
+            </button>
+          }
         }
-        <ul class="regression-list">
-          @for (item of page.cases; track item.caseId) {
-            <li>
+        @if (capability.readSamples && history(); as page) {
+          <table class="wb-case-table" aria-label="Regression run history">
+            <thead>
+              <tr>
+                <th>Your run history</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (item of page.runs; track item.runId) {
+                <tr [class.selected]="run()?.run?.runId === item.runId">
+                  <td>
+                    <button
+                      type="button"
+                      class="pick"
+                      (click)="openRun(item.runId)"
+                      [disabled]="busy() || !!pendingRun()"
+                      [attr.aria-label]="'Open run ' + item.runId"
+                      [attr.aria-current]="
+                        run()?.run?.runId === item.runId ? 'true' : null
+                      "
+                    >
+                      {{ label(item.state) }} · {{ item.runId.slice(0, 8) }}
+                      <span aria-hidden="true">›</span>
+                    </button>
+                    <small>
+                      {{ caseName(item.caseId, item.version) }} · v{{
+                        item.version
+                      }}
+                      ·
+                      {{
+                        item.revision.revisionId === revision().scope.revisionId
+                          ? "Pinned revision"
+                          : "Other revision"
+                      }}
+                    </small>
+                    {{ item.createdAtUtc | date: "medium" : "UTC" }} UTC
+                  </td>
+                </tr>
+              } @empty {
+                <tr>
+                  <td>No runs on this page.</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+          @if (page.nextRunId) {
+            <button
+              class="catalog-button"
+              type="button"
+              (click)="loadHistory(true)"
+              [disabled]="busy()"
+            >
+              Next runs
+            </button>
+          }
+        }
+      </div>
+      <section
+        class="review-body"
+        [attr.aria-labelledby]="run() ? 'regression-result-title' : null"
+      >
+        @if (selected(); as saved) {
+          <section class="summary" aria-label="Selected regression evidence">
+            <div class="summary-heading">
               <div>
-                <strong>{{ item.name }}</strong> · Version {{ item.version
-                }}<br /><small>Revision {{ item.revision.revisionId }}</small>
+                <small>{{ run() ? "Selected run" : "Selected case" }}</small>
+                <h3 id="regression-case-title">
+                  {{ saved.definition.name }} · Version {{ saved.version }}
+                </h3>
               </div>
-              @if (capability.readSamples) {
+              @if (run(); as value) {
+                <span class="state" role="status">
+                  {{ label(value.run.state) }} · Attempt
+                  {{ value.run.attempt }} of 3
+                </span>
+              }
+            </div>
+            @if (run(); as value) {
+              <h3 id="regression-result-title" tabindex="-1">
+                Regression run result
+              </h3>
+              @let report = value.comparison;
+              @let verdict =
+                comparisonStatus(report?.outcome, report?.notEvaluatedReason);
+              <div
+                class="regression-verdict"
+                [attr.data-tone]="verdict.tone"
+                role="status"
+              >
+                <span aria-hidden="true">{{ verdict.icon }}</span>
+                {{ verdict.label }}
+              </div>
+              @if (!verified()) {
+                <p>
+                  The reported comparison conflicts with the saved evidence.
+                </p>
+              } @else if (!report && value.executionOutcome) {
+                <p>
+                  No passing comparison: {{ label(value.executionOutcome) }}.
+                </p>
+              }
+            } @else {
+              <p>Open a run from your history or run this saved version.</p>
+            }
+            <dl class="evidence-facts">
+              <div>
+                <dt>Saved evidence</dt>
+                <dd>
+                  Case v{{ saved.version }} · Mapping v{{ revision().sequence }}
+                </dd>
+              </div>
+              @if (run(); as value) {
+                <div>
+                  <dt>Started (UTC)</dt>
+                  <dd>{{ value.run.createdAtUtc | date: "medium" : "UTC" }}</dd>
+                </div>
+              }
+              <div>
+                <dt>Comparison policy</dt>
+                <dd>
+                  @switch (
+                    run()?.comparison?.policy ??
+                    saved.definition.comparisonPolicy
+                  ) {
+                    @case (exactPolicy) {
+                      Exact bytes and media type
+                    }
+                    @case (ediPolicy) {
+                      Ordered EDI segments · JSON exact
+                    }
+                    @case (csvRowsPolicy) {
+                      Ordered CSV rows and cells
+                    }
+                  }
+                </dd>
+              </div>
+            </dl>
+            @if (run(); as value) {
+              <div class="identity">
+                Run ID <code>{{ value.run.runId }}</code>
+              </div>
+            }
+            <details [open]="!run()">
+              <summary>Case and revision IDs</summary>
+              Case ID <code>{{ saved.caseId }}</code
+              ><br />
+              Pinned revision <code>{{ saved.revision.revisionId }}</code>
+            </details>
+            <div class="regression-actions">
+              <button
+                class="catalog-button regression-primary"
+                type="button"
+                (click)="submit()"
+                [disabled]="busy() || !!pendingRun()"
+              >
+                Run saved version
+              </button>
+              @if (run(); as value) {
                 <button
                   class="catalog-button"
                   type="button"
-                  (click)="openCase(item.caseId, item.version)"
-                  [disabled]="busy() || !!pendingCase() || !!pendingRun()"
+                  (click)="openRun(value.run.runId)"
+                  [disabled]="busy()"
                 >
-                  Open {{ item.name }}
+                  Refresh result
                 </button>
-              } @else {
-                <span>Metadata only</span>
+                @if (isActive()) {
+                  <button
+                    class="catalog-button"
+                    type="button"
+                    (click)="cancelRun()"
+                    [disabled]="busy()"
+                  >
+                    Cancel run
+                  </button>
+                }
               }
-            </li>
+            </div>
+          </section>
+          @if (evidence(); as diff) {
+            <section class="comparison" aria-label="Output comparison">
+              <div class="summary-heading">
+                <h3>{{ diff.name }}</h3>
+                @if (diff.offset !== null) {
+                  <strong>First different byte: {{ diff.offset }}</strong>
+                } @else if (diff.kind) {
+                  <strong>{{ label(diff.kind) }}</strong>
+                }
+              </div>
+              <div class="sides">
+                @for (
+                  side of diff.sides;
+                  track side.label;
+                  let first = $first
+                ) {
+                  <section [attr.aria-label]="side.label">
+                    <h4>
+                      <span aria-hidden="true">{{ first ? "−" : "+" }}</span>
+                      {{ side.label }}
+                    </h4>
+                    @if (side.preview; as preview) {
+                      <small>
+                        {{ preview.length }} bytes · {{ preview.media }} ·
+                        {{ preview.format
+                        }}{{ preview.clipped ? " excerpt" : "" }}
+                      </small>
+                      @for (line of preview.lines; track $index) {
+                        <code [class.marked]="line.marked">{{
+                          line.text
+                        }}</code>
+                      }
+                    } @else {
+                      <p>Document unavailable</p>
+                    }
+                  </section>
+                }
+              </div>
+              <p>
+                @if (workbench()) {
+                  Open Diff to inspect all outputs.
+                }
+                The saved expected result stays unchanged.
+              </p>
+            </section>
           }
-        </ul>
-      }
-      @if (page.nextCaseId) {
-        <button
-          class="catalog-button"
-          type="button"
-          (click)="loadCases(true)"
-          [disabled]="busy()"
-        >
-          Next cases
-        </button>
-      }
-    }
+          @if (run()) {
+            <ng-container [ngTemplateOutlet]="runDetails" />
+          }
+        } @else if (capability.readSamples) {
+          <h3>Review a saved test</h3>
+          <p>
+            Open a case or a run. Completed runs can still differ from their
+            expected results.
+          </p>
+        } @else {
+          <p>
+            Metadata only. Sample documents and run results are unavailable.
+          </p>
+        }
+      </section>
+    </div>
     @if (selected(); as value) {
-      <section
-        class="regression-detail"
-        aria-labelledby="regression-case-title"
-      >
-        <h3 id="regression-case-title">
-          {{ value.definition.name }} · Version {{ value.version }}
-        </h3>
+      <section class="regression-detail" aria-label="Saved case details">
+        <h3>Saved case details</h3>
         @if (capabilities()?.publishCases) {
           <braid-delete-item
             [context]="context()"
@@ -243,18 +448,10 @@
               version: value.version,
             }"
             label="this case and all its versions"
-            (deleted)="selected.set(null); loadCases()"
+            (deleted)="caseDeleted()"
           />
         }
         <dl class="catalog-facts">
-          <dt>Case ID</dt>
-          <dd>
-            <code>{{ value.caseId }}</code>
-          </dd>
-          <dt>Pinned revision</dt>
-          <dd>
-            <code>{{ value.revision.revisionId }}</code>
-          </dd>
           <dt>Test date and time</dt>
           <dd>{{ value.definition.currentDateTime }}</dd>
           <dt>Primary input</dt>
@@ -318,14 +515,6 @@
           }
         </ul>
         <div class="regression-actions">
-          <button
-            class="catalog-button regression-primary"
-            type="button"
-            (click)="submit()"
-            [disabled]="busy() || !!pendingRun()"
-          >
-            Run saved version
-          </button>
           @if (capability.publishCases) {
             <button
               class="catalog-button"
@@ -661,7 +850,7 @@
         </button>
       </div>
     }
-    @if (pendingRun(); as pending) {
+    @if (capability.readSamples && pendingRun(); as pending) {
       <div class="regression-recovery" role="status">
         <h3>Check previous run</h3>
         <p>
@@ -694,152 +883,11 @@
         </button>
       </div>
     }
-    @if (history(); as page) {
-      <h3 class="regression-section-title">Your run history</h3>
-      @if (workbench()) {
-        <div
-          class="regression-table regression-saved-table"
-          role="region"
-          aria-label="Regression run history"
-          tabindex="0"
-        >
-          <table class="wb-case-table" aria-label="Regression run history">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th>State</th>
-                <th>Case version</th>
-                <th>Revision</th>
-                <th>Started (UTC)</th>
-              </tr>
-            </thead>
-            <tbody>
-              @for (item of page.runs; track item.runId) {
-                <tr [class.selected]="run()?.run?.runId === item.runId">
-                  <td>
-                    <button
-                      type="button"
-                      class="catalog-button"
-                      (click)="openRun(item.runId)"
-                      [disabled]="busy() || !!pendingRun()"
-                      [attr.aria-label]="'Open run ' + item.runId"
-                    >
-                      Open run {{ item.runId.slice(0, 8) }}
-                    </button>
-                  </td>
-                  <td>{{ label(item.state) }}</td>
-                  <td>{{ item.version }}</td>
-                  <td>
-                    {{
-                      item.revision.revisionId === revision().scope.revisionId
-                        ? "Pinned revision"
-                        : "Other revision"
-                    }}
-                  </td>
-                  <td>{{ item.createdAtUtc | date: "short" : "UTC" }}</td>
-                </tr>
-              } @empty {
-                <tr>
-                  <td colspan="5">No runs on this page.</td>
-                </tr>
-              }
-            </tbody>
-          </table>
-        </div>
-        <p class="regression-history-note">
-          Completed is a run state. Open a run to review its comparison result.
-        </p>
-      } @else {
-        @if (!page.runs.length) {
-          <p>No runs on this page.</p>
-        }
-        <ul class="regression-list">
-          @for (item of page.runs; track item.runId) {
-            <li>
-              <div>
-                {{ label(item.state) }} · Case {{ item.caseId }} /
-                {{ item.version }}<br /><time
-                  >{{ item.createdAtUtc | date: "medium" : "UTC" }} UTC</time
-                >
-              </div>
-              <button
-                class="catalog-button"
-                type="button"
-                (click)="openRun(item.runId)"
-                [disabled]="busy() || !!pendingRun()"
-              >
-                Open run {{ item.runId }}
-              </button>
-            </li>
-          }
-        </ul>
-      }
-      @if (page.nextRunId) {
-        <button
-          class="catalog-button"
-          type="button"
-          (click)="loadHistory(true)"
-          [disabled]="busy()"
-        >
-          Next runs
-        </button>
-      }
-    }
-    @if (run(); as value) {
-      <section
-        class="regression-detail"
-        aria-labelledby="regression-result-title"
-      >
-        <h3 id="regression-result-title" tabindex="-1">
-          Regression run result
-        </h3>
-        <p role="status">
-          <braid-status-chip [status]="operationStatus(value.run.state)" /> ·
-          Attempt {{ value.run.attempt }} of 3
-        </p>
-        <dl class="catalog-facts">
-          <dt>Run ID</dt>
-          <dd>
-            <code>{{ value.run.runId }}</code>
-          </dd>
-          <dt>Pinned revision</dt>
-          <dd>
-            <code>{{ value.run.revision.revisionId }}</code>
-          </dd>
-          <dt>Case version</dt>
-          <dd>{{ value.run.version }}</dd>
-        </dl>
-        <div class="regression-actions">
-          <button
-            class="catalog-button"
-            type="button"
-            (click)="openRun(value.run.runId)"
-            [disabled]="busy()"
-          >
-            Refresh result
-          </button>
-          @if (isActive()) {
-            <button
-              class="catalog-button"
-              type="button"
-              (click)="cancelRun()"
-              [disabled]="busy()"
-            >
-              Cancel run
-            </button>
-          }
-        </div>
+    <ng-template #runDetails>
+      @let value = run()!;
+      <section class="regression-detail" aria-label="Run details">
+        <h3>Run details</h3>
         @if (value.comparison; as comparison) {
-          <p class="regression-verdict">
-            <braid-status-chip
-              [status]="
-                comparisonStatus(
-                  comparison.outcome,
-                  comparison.notEvaluatedReason
-                )
-              "
-            />
-          </p>
           <details>
             <summary>Technical comparison details</summary>
             Outcome: {{ comparison.outcome }} · Policy: {{ comparison.policy }}
@@ -917,8 +965,6 @@
               </tbody>
             </table>
           </div>
-        } @else if (value.executionOutcome) {
-          <p>No passing comparison: {{ label(value.executionOutcome) }}.</p>
         }
         @for (output of value.outputs || []; track output.name) {
           <p>
@@ -940,7 +986,7 @@
           </p>
         }
       </section>
-    }
+    </ng-template>
     @if (!workbench() && shown(); as output) {
       <section class="regression-detail" aria-label="Output text preview">
         <h3>{{ output.name }}</h3>

@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import { workspaceFixture, legacyId } from "./workspace-chat.fixture";
 import { projectPath } from "./catalog.fixture";
+import { routeOrganizationContext } from "./organization-context.fixture";
 import {
   backToUnifiedChat,
   waitForUnifiedRoute,
@@ -381,7 +382,7 @@ test("a disabled chat route offers no panel action or misleading instructions", 
   page,
 }) => {
   const fixture = await workspaceFixture(page);
-  await page.route("**/api/v1/catalog/context", (route) =>
+  await routeOrganizationContext(page, (route) =>
     route.fulfill({
       json: {
         ...fixture.data.context,

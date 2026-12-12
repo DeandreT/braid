@@ -1,5 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
+import {
+  organizationContext,
+  organizationContextPath,
+} from "./organization-context.fixture";
 
 test("capture authorized operations in the shared shell", async ({ page }) => {
   const directory = process.env.BRAID_UI_CAPTURE_DIR;
@@ -40,6 +44,34 @@ const target = "70000000-0000-4000-8000-000000000001";
 const environment = "70000000-0000-4000-8000-000000000002";
 const delivery = "70000000-0000-4000-8000-000000000003";
 const base = catalogApi(mappingPath(synthetic.mapping.scope)) + "/operations";
+const failedRequest = {
+  kind: "invocation",
+  request_id: "80000000-0000-4000-8000-000000000001",
+  caller_client_id: target,
+  tenant_id: environment,
+  object_id: synthetic.actor,
+  provider: "synthetic",
+  release_id: "90000000-0000-4000-8000-000000000001",
+  started_at: "2026-10-24T10:00:00-07:00",
+  finished_at: "2026-10-24T10:00:00.125-07:00",
+  state: "failed",
+  outcome: "executionFailed",
+  attempt: 2,
+  input_bytes: 64,
+  output_bytes: null,
+  replay_count: 0,
+  replayed: false,
+  latency_ms: 125,
+};
+const runningRequest = {
+  ...failedRequest,
+  request_id: "80000000-0000-4000-8000-000000000002",
+  state: "running",
+  outcome: null,
+  finished_at: null,
+  latency_ms: null,
+  release_id: null,
+};
 
 /** Synthetic browser boundary only. Real release admission and storage have PostgreSQL/HTTP tests. */
 async function fixture(page: Page, session = false) {
@@ -90,16 +122,19 @@ async function fixture(page: Page, session = false) {
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    if (session && url.pathname === "/api/v1/catalog/context")
+    const qualified = url.pathname === organizationContextPath(synthetic.org);
+    if (session && (qualified || url.pathname === "/api/v1/catalog/context")) {
+      const context = {
+        ...synthetic.context,
+        mode: "session",
+        identityContext: state.identity,
+        actorPrincipalId: state.actor,
+        requestToken: "ZXBvY2gtYQ",
+      };
       return route.fulfill({
-        json: {
-          ...synthetic.context,
-          mode: "session",
-          identityContext: state.identity,
-          actorPrincipalId: state.actor,
-          requestToken: "ZXBvY2gtYQ",
-        },
+        json: qualified ? organizationContext(context) : context,
       });
+    }
     if (
       url.pathname ===
       catalogApi(mappingPath(synthetic.mapping.scope)).split("/mappings/")[0]
@@ -147,6 +182,24 @@ async function fixture(page: Page, session = false) {
       return;
     }
     state.reads.push(request.url());
+    if (url.pathname.endsWith("/invocations")) {
+      if (!state.operationsEnabled)
+        return route.fulfill({ status: 404, json: { code: "notFound" } });
+      const first = url.searchParams.get("offset") === "0";
+      const outcome = url.searchParams.get("outcome");
+      const records =
+        url.pathname === `${base}/${target}/invocations`
+          ? [runningRequest, failedRequest]
+          : [runningRequest];
+      return route.fulfill({
+        json: {
+          items: first
+            ? records.filter((r) => !outcome || r.outcome === outcome)
+            : [],
+          nextOffset: first ? 20 : null,
+        },
+      });
+    }
     if (url.pathname === base || url.pathname.endsWith("/targets")) {
       await route.fulfill({
         json: {
@@ -216,11 +269,7 @@ async function fixture(page: Page, session = false) {
       await route.fulfill({
         json: {
           items: [],
-          nextOffset:
-            url.pathname.endsWith("/invocations") &&
-            url.searchParams.get("offset") === "0"
-              ? 20
-              : null,
+          nextOffset: null,
         },
       });
     }
@@ -439,6 +488,109 @@ test("delivery resolution drafts survive a same-owner check but clear for anothe
     page.getByRole("combobox", { name: "Action", exact: true }),
   ).toHaveValue("activate");
   await expectWarning(page, false);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("Publisher inspects a failed request at 360px and returns by keyboard without writing", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const state = await fixture(page);
+  state.role = "publisher";
+  await page.getByRole("button", { name: "View invocations" }).click();
+  const details = page.getByRole("region", { name: "Invocation details" });
+  const list = page.getByRole("region", { name: "Invocations", exact: true });
+  const failed = list.getByRole("button", { name: /Execution failed/ });
+  await expect(details).toContainText(runningRequest.request_id);
+  await failed.press("Enter");
+  await expect(details.getByRole("heading")).toBeFocused();
+  await expect(failed).toHaveAttribute("aria-pressed", "true");
+  for (const id of [failedRequest.request_id, failedRequest.release_id]) {
+    const code = details.getByText(id, { exact: true });
+    await expect(code).toBeVisible();
+    expect(
+      await code.evaluate((el) => el.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(360);
+  }
+  await expect(details).toContainText("2026-10-24 17:00:00.125");
+  await expect(details).toContainText("125 ms");
+  await expect(details.getByText("failed", { exact: true })).toBeVisible();
+  await expect(
+    details.getByText("executionFailed", { exact: true }),
+  ).toBeVisible();
+  await details.getByText("Caller, sizes and replay metadata").click();
+  await expect(
+    details.getByText("Not recorded", { exact: true }),
+  ).toBeVisible();
+  await expect(details.getByText(target, { exact: true })).toBeVisible();
+  expect((await details.boundingBox())!.y).toBeLessThan(
+    (await list.boundingBox())!.y,
+  );
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+  await details
+    .getByRole("button", { name: "Back to selected request" })
+    .press("Enter");
+  await expect(failed).toBeFocused();
+  await expect(page.getByRole("button", { name: "Apply action" })).toHaveCount(
+    0,
+  );
+  expect(state.reads.map((url) => new URL(url).pathname)).toEqual([
+    base,
+    `${base}/${target}/invocations`,
+  ]);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("inspection clears stale details across filters, pages, targets and feature refusal", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await select(page);
+  const view = page.getByRole("combobox", { name: "View", exact: true });
+  const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+  const details = page.getByRole("region", { name: "Invocation details" });
+  await page.getByLabel("Qualification ID").fill(delivery);
+  await view.selectOption("invocations");
+  await refresh.click();
+  await expect(details).toContainText(runningRequest.request_id);
+  await page.getByText("Invocation filters", { exact: true }).click();
+  const outcome = page.getByLabel("Outcome", { exact: true });
+  await outcome.fill(failedRequest.outcome);
+  await expect(details).toHaveCount(0);
+  await refresh.click();
+  await expect(details).toContainText(failedRequest.release_id);
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.getByText("No records in this selection.")).toBeVisible();
+  await expect(details).toHaveCount(0);
+  await outcome.clear();
+  await refresh.click();
+  await page.getByRole("button", { name: /Execution failed/ }).click();
+  await expect(details).toContainText(failedRequest.release_id);
+  await page.getByLabel("Target ID", { exact: true }).fill(environment);
+  await expect(details).toHaveCount(0);
+  await refresh.click();
+  await expect(details).toContainText(runningRequest.request_id);
+  await expect(details).not.toContainText(failedRequest.release_id);
+  state.operationsEnabled = false;
+  await refresh.click();
+  await expect(page.getByText(/Operations are unavailable/)).toBeVisible();
+  await expect(details).toHaveCount(0);
+  await view.selectOption("history");
+  await expect(page.getByLabel("Target ID", { exact: true })).toHaveValue(
+    target,
+  );
+  await expect(page.getByLabel("Qualification ID")).toHaveValue(delivery);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("losing project access prevents invocation dispatch", async ({ page }) => {
+  const state = await fixture(page);
+  state.role = "viewer";
+  await page.getByRole("button", { name: "View invocations" }).click();
+  await expect(page.getByText(/Operations are unavailable/)).toBeVisible();
+  expect(state.reads).toHaveLength(1);
   expect(state.writes).toHaveLength(0);
 });
 

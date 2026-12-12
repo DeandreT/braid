@@ -32,6 +32,28 @@ interface ProjectScreen {
     CreationEntryComponent,
   ],
   templateUrl: "./project-page.component.html",
+  styles: `
+    .project-version {
+      display: inline-flex;
+      align-items: center;
+      min-height: 32px;
+      color: var(--text-accent);
+      font-weight: 700;
+      text-underline-offset: 3px;
+    }
+    @media (max-width: 600px) {
+      .catalog-row-main {
+        flex-basis: 100%;
+      }
+      .catalog-row-meta {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .project-version {
+        min-height: 44px;
+      }
+    }
+  `,
 })
 export class ProjectPageComponent extends CatalogRoutePage<
   ProjectScreen,

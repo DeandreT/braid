@@ -47,6 +47,7 @@ export class WorkbenchFrameComponent {
   readonly command = output<WorkbenchCommand>();
   readonly paletteOpened = output<void>();
   readonly dockContext = input("");
+  readonly dismissibleDock = input<DockView | null>(null);
   readonly viewLabels = workbenchLabels;
   readonly viewOptions = input<readonly WorkbenchView[]>(workbenchViews);
   readonly docks: readonly { id: DockView; label: string }[] = [
@@ -151,7 +152,8 @@ export class WorkbenchFrameComponent {
       !event.defaultPrevented &&
       !this.document.querySelector("#account-menu") &&
       !this.document.querySelector(".chat-focused.chat-open") &&
-      this.focusedTray() &&
+      (this.focusedTray() ||
+        this.state.selection().dock === this.dismissibleDock()) &&
       !this.state.layout().dockCollapsed &&
       !this.document.querySelector("dialog[open]")
     ) {
@@ -169,8 +171,9 @@ export class WorkbenchFrameComponent {
     this.state.dispatch({ kind: "view", view });
     if (focus) this.focus(`[data-workflow="${view}"]`);
   }
-  selectDock(dock: DockView, focus = false): void {
-    if (this.state.layout().dockCollapsed)
+  selectDock(dock: DockView, focus = false, returnTo?: HTMLElement): void {
+    if (returnTo) this.trayReturn = returnTo;
+    else if (this.state.layout().dockCollapsed)
       this.trayReturn =
         this.document.activeElement instanceof HTMLElement
           ? this.document.activeElement

@@ -198,10 +198,13 @@
               }
             </div>
             <div class="catalog-row-meta">
-              <span
-                >Revision {{ mapping.head.sequence }} ·
-                {{ mapping.backendId }}</span
+              <a
+                class="project-version"
+                [routerLink]="routes.revision(mapping.head.scope)"
+                [queryParams]="{}"
+                >Version {{ mapping.head.sequence }}</a
               >
+              <span>{{ mapping.backendId }}</span>
               @if (mapping.access.role !== view.project.access.role) {
                 <span class="catalog-badge">{{
                   roleLabel(mapping.access.role)

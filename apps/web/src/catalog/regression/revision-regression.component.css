@@ -1,12 +1,14 @@
 :host {
   display: block;
   min-width: 0;
+  container-type: inline-size;
 }
 .regression-panel {
   margin-top: 20px;
 }
 :host .regression-panel {
-  padding: 20px;
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
 }
 .regression-heading {
   display: flex;
@@ -14,7 +16,7 @@
   align-items: flex-start;
   flex-wrap: wrap;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 10px;
 }
 .regression-heading > div {
   min-width: 0;
@@ -53,8 +55,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 14px;
-  margin: 0 0 14px;
-  padding: 14px 16px;
+  margin: 0;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-subtle);
@@ -77,20 +79,6 @@
   margin: 0 0 0 auto;
   color: var(--text-muted);
   font-size: 0.75rem;
-}
-.regression-list {
-  list-style: none;
-  padding: 0;
-}
-.regression-list li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--border-2);
-  overflow-wrap: anywhere;
 }
 .regression-detail {
   border: 1px solid var(--border);
@@ -159,25 +147,8 @@ textarea {
 .regression-recovery button {
   margin: 4px;
 }
-.regression-verdict {
-  font-weight: 600;
-}
 .regression-table {
   overflow-x: auto;
-}
-.regression-saved-table {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-.regression-panel .regression-section-title {
-  margin: 22px 0 12px;
-  color: var(--text);
-  font-size: 0.9375rem;
-}
-.regression-panel .regression-history-note {
-  margin: 10px 0 0;
-  color: var(--text-muted);
-  font-size: 0.75rem;
 }
 table {
   border-collapse: collapse;
@@ -193,14 +164,6 @@ td {
 code {
   overflow-wrap: anywhere;
 }
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 420px;
-  overflow: auto;
-  padding: 12px;
-  background: var(--surface-muted-10);
-}
 @media (max-width: 640px) {
   .regression-actions {
     align-items: stretch;
@@ -210,42 +173,71 @@ pre {
     margin: 0;
   }
 }
-.wb-case-table {
-  border-collapse: collapse;
-  width: 100%;
+.review {
+  display: grid;
+  grid-template-columns: minmax(14rem, 29%) minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
   font-size: 0.8125rem;
-  min-width: 640px;
+  line-height: 1.45;
 }
-.wb-case-table th,
-.wb-case-table td {
-  text-align: left;
-  padding: 12px 14px;
-  height: var(--wb-row-height, 32px);
-  border-bottom: 1px solid var(--border);
+.picker,
+.summary,
+.comparison,
+.sides section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
 }
-.wb-case-table td:last-child {
-  text-align: right;
+.picker {
+  overflow: auto;
+  max-height: 32rem;
+  scrollbar-gutter: stable;
 }
-.wb-case-table td .catalog-button {
-  padding: 5px 10px;
+.wb-case-table {
+  table-layout: fixed;
+}
+.wb-case-table td,
+.wb-case-table th {
+  padding: 6px 12px;
+  color: var(--text-muted);
   font-size: 0.75rem;
+}
+.wb-case-table td small {
+  display: block;
+  font-size: inherit;
 }
 .wb-case-table tbody tr:hover td {
   background: var(--surface-subtle-2);
 }
-.wb-case-table th {
-  font-size: 0.75rem;
-  background: var(--surface-muted-5);
-  color: var(--text-muted-6);
-  font-weight: 600;
+.picker th {
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 0.875rem;
 }
-.wb-case-table th button {
+.picker th span {
+  margin-left: 8px;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.wb-case-table button {
   border: 0;
   background: none;
   font: inherit;
   cursor: pointer;
-  color: inherit;
+  color: var(--text);
   padding: 0;
+}
+.wb-case-table .pick {
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+  align-items: center;
+  text-align: left;
+  font-weight: 700;
+  font-size: 0.8125rem;
+  width: 100%;
+  overflow-wrap: anywhere;
 }
 .wb-case-table tr.selected td {
   background: var(--wb-selection-tint);
@@ -255,6 +247,142 @@ pre {
 }
 .wb-case-table tbody tr:last-child td {
   border-bottom: 0;
+}
+.summary,
+.comparison {
+  padding: 12px 14px;
+}
+.summary-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.review .review-body h3 {
+  margin: 0;
+  font-size: 0.9375rem;
+  color: var(--text);
+}
+.review #regression-result-title {
+  margin-top: 6px;
+  font-size: 1.0625rem;
+}
+.summary small {
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.state {
+  background: var(--wb-evidence-tint);
+  color: var(--wb-evidence-text);
+  padding: 3px 8px;
+  border-radius: 12px;
+  font-size: 0.75rem;
+}
+.regression-verdict {
+  margin: 8px 0;
+  border-radius: 0 6px 6px 0;
+  padding: 8px 10px;
+  border-left: 3px solid currentColor;
+  color: var(--wb-attention-text);
+  background: var(--wb-attention-tint);
+  font-size: 0.9375rem;
+  font-weight: 700;
+}
+.regression-verdict[data-tone="failure"],
+.sides section:first-child .marked {
+  color: var(--wb-failure-text);
+  background: var(--wb-failure-tint);
+}
+.regression-verdict[data-tone="success"],
+.sides section:last-child .marked {
+  color: var(--wb-success-text);
+  background: var(--wb-success-tint);
+}
+.evidence-facts,
+.sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.evidence-facts dt,
+.identity,
+.review summary,
+.sides small {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.evidence-facts dd {
+  font-weight: 650;
+  margin: 0;
+}
+.review summary {
+  cursor: pointer;
+  margin-top: 4px;
+  font-weight: 600;
+}
+.summary .regression-actions {
+  margin-bottom: 0;
+}
+.comparison {
+  margin-top: 12px;
+}
+.sides {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.sides section {
+  padding-bottom: 6px;
+}
+.sides h4 {
+  margin: 0;
+  background: var(--surface-subtle);
+  border-radius: 8px 8px 0 0;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 8px;
+  color: var(--text);
+}
+.sides small {
+  display: block;
+  padding: 4px 8px;
+}
+.sides code {
+  display: block;
+  white-space: pre-wrap;
+  padding: 1px 8px;
+  font:
+    0.75rem/1.5 ui-monospace,
+    monospace;
+}
+.sides .marked {
+  font-weight: 700;
+  border-left: 3px solid currentColor;
+  padding-left: 5px;
+}
+.review .comparison p {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.regression-panel :focus-visible {
+  outline: 2px solid var(--wb-focus);
+  outline-offset: 2px;
+}
+@container (max-width: 680px) {
+  .review {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .picker {
+    max-height: 16rem;
+  }
+  .review .pick {
+    min-height: 44px;
+  }
+  .regression-panel .catalog-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .wb-case-filter {
   display: flex;

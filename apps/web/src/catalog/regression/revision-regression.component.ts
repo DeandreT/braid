@@ -1,6 +1,6 @@
 import { DeleteItemComponent } from "../deletion/delete-item.component";
 import { nativeProfile } from "../previews/native-document-contract";
-import { DOCUMENT, DatePipe } from "@angular/common";
+import { DOCUMENT, DatePipe, NgTemplateOutlet } from "@angular/common";
 import {
   Component,
   DestroyRef,
@@ -13,12 +13,8 @@ import {
   untracked,
 } from "@angular/core";
 import { FormsModule } from "@angular/forms";
-import { StatusChipComponent } from "../../workbench/status-chip.component";
 import { MetadataValueComponent } from "../../workbench/metadata-value.component";
-import {
-  comparisonStatus,
-  operationStatus,
-} from "../../workbench/presentation";
+import { comparisonStatus } from "../../workbench/presentation";
 import { RouterLink } from "@angular/router";
 import { Subscription, map, switchMap, type Observable } from "rxjs";
 import { BrowserSessionState } from "../../auth/browser-session-state";
@@ -47,6 +43,7 @@ import {
   type RunPage,
 } from "./regression-api";
 import { canonicalDefinition } from "./regression-definition";
+import { consistentEvidence, outputEvidence } from "./regression-evidence";
 import {
   RegressionViewRecovery,
   type DocumentDraft,
@@ -85,7 +82,7 @@ const maxBytes = 8 * 1024 * 1024;
     FormsModule,
     DatePipe,
     RouterLink,
-    StatusChipComponent,
+    NgTemplateOutlet,
     MetadataValueComponent,
     HelpLinkComponent,
     DocumentViewComponent,
@@ -96,7 +93,6 @@ const maxBytes = 8 * 1024 * 1024;
 })
 export class RevisionRegressionComponent {
   readonly comparisonStatus = comparisonStatus;
-  readonly operationStatus = operationStatus;
   readonly context = input.required<CatalogContext>();
   readonly mapping = input.required<CatalogMapping>();
   readonly revision = input.required<CatalogRevision>();
@@ -162,7 +158,35 @@ export class RevisionRegressionComponent {
   );
   readonly history = signal<RunPage | null>(null);
   readonly selected = signal<CaseDetail | null>(null);
-  readonly run = signal<RegressionRun | null>(null);
+  private readonly loadedRun = signal<RegressionRun | null>(null);
+  // The workbench dock consumes this same selection. Never expose a run
+  // independently while its pinned case is still loading or unavailable.
+  private readonly pairedRun = computed(() => {
+    const value = this.loadedRun();
+    const saved = this.selected();
+    return this.capabilities()?.readSamples &&
+      value &&
+      saved &&
+      saved.caseId === value.run.caseId &&
+      saved.version === value.run.version &&
+      this.isCurrentRevision(saved.revision) &&
+      this.isCurrentRevision(value.run.revision)
+      ? value
+      : null;
+  });
+  readonly verified = computed(() => {
+    const value = this.pairedRun();
+    return !!value && consistentEvidence(this.selected()!.definition, value);
+  });
+  readonly run = computed(() => {
+    const value = this.pairedRun();
+    return value && !this.verified() ? { ...value, comparison: null } : value;
+  });
+  readonly evidence = computed(() =>
+    this.verified()
+      ? outputEvidence(this.selected()!.definition, this.run()!)
+      : null,
+  );
   readonly busy = signal(false);
   readonly importing = signal(0);
   readonly error = signal<string | null>(null);
@@ -262,7 +286,18 @@ export class RevisionRegressionComponent {
     );
   }
   openCase(id: string, version: string, refreshCases = false): void {
-    if (this.busy() || this.pendingCase() || this.pendingRun()) return;
+    if (
+      this.busy() ||
+      this.pendingCase() ||
+      this.pendingRun() ||
+      !this.capabilities()?.readSamples
+    )
+      return;
+    const current = this.loadedRun();
+    if (current?.run.caseId !== id || current.run.version !== version)
+      this.clearResult();
+    this.selected.set(null);
+    this.shown.set(null);
     this.send(
       (context) => this.api.case(context, this.mapping().scope, id, version),
       (value) => {
@@ -493,14 +528,15 @@ export class RevisionRegressionComponent {
         this.pendingCase.set(null);
         this.editing.set(false);
         this.notice.set("The exact fixture version is saved.");
-        if (this.pendingRun()) this.loadCases();
+        if (this.pendingRun() || !this.capabilities()?.readSamples)
+          this.loadCases();
         else this.openCase(pending.id, pending.version, true);
       },
     );
   }
   recoverPublication(): void {
     const pending = this.pendingCase();
-    if (!pending || this.busy()) return;
+    if (!pending || this.busy() || !this.capabilities()?.readSamples) return;
     this.send(
       (context) =>
         this.api.case(
@@ -536,16 +572,26 @@ export class RevisionRegressionComponent {
   }
   private selectCase(value: CaseDetail): void {
     this.otherRevision.set(null);
-    const run = this.run();
+    const run = this.loadedRun();
     if (
       run &&
       (run.run.caseId !== value.caseId || run.run.version !== value.version)
     ) {
-      this.stopTimer();
-      this.run.set(null);
+      this.clearResult();
     }
     this.selected.set(value);
     this.shown.set(null);
+    if (this.isActive()) this.schedulePoll(this.run()!.run.runId);
+  }
+  private clearResult(): void {
+    this.stopTimer();
+    this.loadedRun.set(null);
+    this.shown.set(null);
+  }
+  caseDeleted(): void {
+    this.clearResult();
+    this.selected.set(null);
+    this.loadCases();
   }
   submit(): void {
     const value = this.selected();
@@ -570,10 +616,11 @@ export class RevisionRegressionComponent {
   }
   retryRun(): void {
     const pending = this.pendingRun();
-    if (!pending || this.busy()) return;
+    if (!pending || this.busy() || !this.capabilities()?.readSamples) return;
     this.sendRun(() => pending);
   }
   private sendRun(record: () => PendingRun): void {
+    this.clearResult();
     this.send(
       (context) => {
         const pending = record();
@@ -595,8 +642,14 @@ export class RevisionRegressionComponent {
     if (pending) this.openRun(pending.id);
   }
   openRun(id: string, cancel = false): void {
-    if (this.busy()) return;
+    if (this.busy() || !this.capabilities()?.readSamples) return;
+    const current = this.run()?.run;
+    const listed =
+      current?.runId === id
+        ? current
+        : this.history()?.runs.find((item) => item.runId === id);
     this.stopTimer();
+    if (current?.runId !== id || !this.isActive()) this.clearResult();
     this.send(
       (context) => this.api.run(context, this.mapping().scope, id, cancel),
       (value) => {
@@ -620,11 +673,22 @@ export class RevisionRegressionComponent {
           } else this.rejectDifferentRevision(value.run.revision);
           return;
         }
+        if (
+          listed &&
+          (listed.caseId !== value.run.caseId ||
+            listed.version !== value.run.version ||
+            listed.revision.revisionId !== value.run.revision.revisionId)
+        ) {
+          this.clearResult();
+          this.error.set(
+            "The returned evidence does not match the selected run.",
+          );
+          return;
+        }
         this.otherRevision.set(null);
         this.pendingRun.set(null);
-        this.run.set(value);
+        this.loadedRun.set(value);
         this.shown.set(null);
-        if (active(value)) this.schedulePoll(id);
         const selected = this.selected();
         if (
           !selected ||
@@ -633,7 +697,7 @@ export class RevisionRegressionComponent {
         ) {
           this.selected.set(null);
           this.openCase(value.run.caseId, value.run.version);
-        }
+        } else if (active(value)) this.schedulePoll(id);
       },
     );
   }
@@ -642,6 +706,7 @@ export class RevisionRegressionComponent {
     if (value && active(value)) this.openRun(value.run.runId, true);
   }
   show(item: RegressionDocument, expected = false): void {
+    if (!this.capabilities()?.readSamples) return;
     if (this.workbench()) {
       this.documentSelected.emit({ name: item.name, expected });
       return;
@@ -652,6 +717,7 @@ export class RevisionRegressionComponent {
     });
   }
   download(item: RegressionDocument): void {
+    if (!this.capabilities()?.readSamples) return;
     const bytes = decodeBytes(item.bytesBase64Url);
     const url = URL.createObjectURL(
       new Blob([bytes as BlobPart], {
@@ -678,10 +744,18 @@ export class RevisionRegressionComponent {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
   byteCount(item: RegressionDocument): number {
-    return decodeBytes(item.bytesBase64Url).length;
+    // RegressionApi has already validated canonical, unpadded base64url.
+    return Math.floor((item.bytesBase64Url.length * 3) / 4);
   }
   isActive(): boolean {
     return this.run() !== null && active(this.run()!);
+  }
+  caseName(id: string, version: string): string {
+    return (
+      this.cases()?.cases.find(
+        (item) => item.caseId === id && item.version === version,
+      )?.name ?? `Case ${id}`
+    );
   }
   label(value: string): string {
     return value
@@ -700,7 +774,7 @@ export class RevisionRegressionComponent {
   private rejectDifferentRevision(scope: CatalogRevisionScope): void {
     this.stopTimer();
     this.selected.set(null);
-    this.run.set(null);
+    this.loadedRun.set(null);
     this.shown.set(null);
     this.otherRevision.set({ ...scope });
   }
@@ -741,6 +815,7 @@ export class RevisionRegressionComponent {
         error: (error: unknown) => {
           if (epoch !== this.epoch || operation !== this.operation) return;
           this.busy.set(false);
+          if (!this.selected()) this.clearResult();
           if (
             error instanceof RegressionError &&
             ["notFound", "rejected"].includes(error.kind)
@@ -1024,7 +1099,7 @@ export class RevisionRegressionComponent {
     this.caseFilter.set("");
     this.history.set(null);
     this.selected.set(null);
-    this.run.set(null);
+    this.loadedRun.set(null);
     this.busy.set(false);
     this.error.set(null);
     this.notice.set(null);
@@ -1042,9 +1117,10 @@ export class RevisionRegressionComponent {
   }
   private hidePrivate(): void {
     this.otherRevision.set(null);
+    this.history.set(null);
     this.stopTimer();
     this.selected.set(null);
-    this.run.set(null);
+    this.loadedRun.set(null);
     this.shown.set(null);
     this.inputs.set([]);
     this.outputs.set([]);

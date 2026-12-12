@@ -1,9 +1,15 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { controlledData, P } from "./revision-reports-controlled.fixture";
+import {
+  organizationContext,
+  organizationContextPath,
+  routeOrganizationContext,
+} from "./organization-context.fixture";
 import {
   catalogApi,
   projectPath,
   mappingPath,
+  revisionPath,
   synthetic,
   syntheticCatalog,
 } from "./catalog.fixture";
@@ -81,7 +87,7 @@ test("notification popover closes on Escape from the bell and drops a read acros
 }) => {
   await syntheticCatalog(page);
   let actor = synthetic.context.actorPrincipalId;
-  await page.route("**/api/v1/catalog/context", (route) =>
+  await routeOrganizationContext(page, (route) =>
     route.fulfill({ json: { ...synthetic.context, actorPrincipalId: actor } }),
   );
   let release = () => {};
@@ -201,6 +207,8 @@ async function fixture(page: Page, session = false) {
       highlights: [{ start: 8, length: 5 }],
     },
   };
+  const hits = [hit];
+  let revisionReads = 0;
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url()),
       path = url.pathname;
@@ -212,6 +220,8 @@ async function fixture(page: Page, session = false) {
       });
     if (path === "/api/v1/catalog/context")
       return route.fulfill({ json: context });
+    if (path === organizationContextPath(context.allowedOrganizationId))
+      return route.fulfill({ json: organizationContext(context) });
     if (path.endsWith("/search")) {
       requests.push(url);
       if (!authenticated) return route.fulfill({ status: 401 });
@@ -224,7 +234,7 @@ async function fixture(page: Page, session = false) {
       return route.fulfill({
         json: {
           query: url.searchParams.get("q"),
-          hits: url.searchParams.has("cursor") ? [] : [hit],
+          hits: url.searchParams.has("cursor") ? [] : hits,
           nextCursor: url.searchParams.has("cursor") ? null : "bmV4dA",
         },
       });
@@ -233,7 +243,10 @@ async function fixture(page: Page, session = false) {
       return route.fulfill({ json: data.project });
     if (path === catalogApi(mappingPath(data.mapping.scope)))
       return route.fulfill({ json: data.mapping });
-    if (path === data.apiPath) return route.fulfill({ json: data.revision });
+    if (path === data.apiPath) {
+      revisionReads++;
+      return route.fulfill({ json: data.revision });
+    }
     if (path.startsWith(data.reportPath("projection")))
       return route.fulfill({ json: data.projection });
     if (path.startsWith(data.reportPath("validation")))
@@ -243,6 +256,8 @@ async function fixture(page: Page, session = false) {
   return {
     data,
     hit,
+    hits,
+    revisionReads: () => revisionReads,
     requests,
     expire: () => {
       authenticated = false;
@@ -252,6 +267,172 @@ async function fixture(page: Page, session = false) {
     },
   };
 }
+
+async function tabTo(page: Page, target: Locator) {
+  await expect(target).toBeVisible();
+  for (let i = 0; i < 30; i++) {
+    if (await target.evaluate((node) => node === document.activeElement)) break;
+    await page.keyboard.press("Tab");
+  }
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(target).not.toHaveCSS("outline-style", "none");
+}
+
+function advanceHead(mapping: typeof synthetic.mapping) {
+  mapping.head = {
+    ...mapping.head,
+    sequence: "2",
+    scope: {
+      ...mapping.head.scope,
+      revisionId: "40000000-0000-4000-8000-000000000002",
+    },
+  };
+}
+
+test("360px keyboard search filters only this page and opens the pinned version after a new head", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const source = await fixture(page);
+  const { mapping, revision, project } = source.data;
+  const mappingHit: SearchHit = {
+    ...source.hit,
+    kind: "mapping",
+    title: { text: "Order mapping", highlights: [] },
+    resourceId: null,
+    projectionDerivationId: null,
+  };
+  source.hits.unshift(
+    mappingHit,
+    {
+      ...mappingHit,
+      kind: "revision",
+      title: { text: "Order.json", highlights: [] },
+    },
+    {
+      ...mappingHit,
+      kind: "project",
+      title: { text: "Orders", highlights: [] },
+      revisionId: null,
+      mappingId: null,
+    },
+    {
+      ...source.hit,
+      kind: "rule",
+      resourceId: "controlled-rule",
+      title: { text: "Order rule", highlights: [] },
+    },
+  );
+  await page.goto("/catalog/search");
+  await expect(page.getByLabel("Search text")).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await expect(
+    page.getByRole("searchbox", { name: "Search catalog" }),
+  ).toBeFocused();
+  await page.keyboard.type("Order");
+  await expect(
+    page.getByRole("button", { name: "Search catalog", exact: true }),
+  ).toBeEnabled();
+  await page.keyboard.press("Enter");
+  const results = page.locator(".catalog-search-results");
+  const versions = results.getByRole("link", {
+    name: "Open Version 1",
+    exact: true,
+  });
+  await expect(versions).toHaveCount(4);
+  expect(source.revisionReads()).toBe(1);
+  await expect(versions.nth(1)).toHaveAttribute(
+    "href",
+    revisionPath(revision.scope),
+  );
+  await expect(versions.nth(2)).toHaveAttribute(
+    "href",
+    `${revisionPath(revision.scope)}?projectionDerivationId=${P}#rule:controlled-rule`,
+  );
+  await expect(
+    results.getByRole("link", { name: "Open project" }),
+  ).toHaveAttribute("href", projectPath(project.scope));
+  const group = page.getByRole("group", { name: "Result kinds on this page" });
+  const mappings = group.getByRole("button", { name: /mappings 1/i });
+  await tabTo(page, mappings);
+  await page.keyboard.press("Space");
+  await expect(mappings).toHaveAttribute("aria-pressed", "true");
+  await expect(group.getByRole("button", { name: "All 5" })).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+  await expect(results.getByRole("listitem")).toHaveCount(1);
+  await expect(results).toContainText("Order mapping");
+  await expect(page.getByRole("link", { name: "Next page" })).toHaveAttribute(
+    "href",
+    /q=Order&cursor=bmV4dA$/,
+  );
+  expect(source.requests).toHaveLength(1);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+  advanceHead(mapping);
+  await tabTo(page, versions);
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`${revisionPath(revision.scope)}$`));
+  await expect(page.locator(".wb-version-number")).toHaveText("Version 1");
+});
+
+test("360px Project separates the overview from the displayed version and never follows a newer head", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const mapping = structuredClone(synthetic.mapping);
+  await syntheticCatalog(page, {
+    [catalogApi(mappingPath(mapping.scope))]: mapping,
+  });
+  await page.goto(projectPath(synthetic.project.scope));
+  const list = page.getByRole("list", { name: "Mappings", exact: true });
+  const overview = list.getByRole("link", { name: mapping.name, exact: true });
+  const version = list.getByRole("link", { name: "Version 1", exact: true });
+  await expect(overview).toHaveAttribute("href", mappingPath(mapping.scope));
+  await expect(version).toHaveAttribute(
+    "href",
+    revisionPath(synthetic.revision.scope),
+  );
+  await tabTo(page, overview);
+  advanceHead(mapping);
+  await page.keyboard.press("Tab");
+  await expect(version).toBeFocused();
+  await expect(version).toBeInViewport();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(360);
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(
+    new RegExp(`${revisionPath(synthetic.revision.scope)}$`),
+  );
+  await expect(page.locator(".wb-version-number")).toHaveText("Version 1");
+});
+
+test("a missing target has no fallback link and a fresh search removes no-longer-readable hits", async ({
+  page,
+}) => {
+  const source = await fixture(page);
+  await page.route(`**${source.data.apiPath}`, (route) =>
+    route.fulfill({ status: 404, json: { code: "notFound" } }),
+  );
+  await page.goto("/catalog/search?q=Order");
+  const results = page.locator(".catalog-search-results");
+  await expect(results).toContainText("Version unavailable");
+  await expect(results.getByRole("link")).toHaveCount(0);
+  source.hits.length = 0;
+  await page.getByLabel("Search text", { exact: true }).press("Enter");
+  await expect(
+    page.getByText("No matching resources you can read."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("group", { name: "Result kinds on this page" }),
+  ).toHaveCount(0);
+  await expect(page.getByText(source.hit.title.text)).toHaveCount(0);
+  expect(source.revisionReads()).toBe(0);
+});
 
 test("session fixtures obey display-name and canonical identity and token contracts", () => {
   const status = sessionStatus();
@@ -404,7 +585,7 @@ test("keyboard submission resets paging and a changed owner cannot reuse a curso
   await expect(page.locator(".catalog-search-results li")).toHaveCount(1);
   expect(source.requests.at(-1)!.searchParams.has("cursor")).toBe(false);
   const count = source.requests.length;
-  await page.route("**/api/v1/catalog/context", (route) =>
+  await routeOrganizationContext(page, (route) =>
     route.fulfill({
       json: {
         ...source.data.context,

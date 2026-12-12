@@ -21,7 +21,7 @@ not production data.
 
 In the workbench, open the **Tests** view. braid loads the saved test cases
 and your run history, and shows the default comparison. Use
-**Filter cases** to find a case, and choose **Open** next to it to see its
+**Filter cases** to find a case, and choose it by name to see its
 inputs, parameters, test date and time, and expected outputs.
 
 A case belongs to the revision it was saved with. A case saved with another

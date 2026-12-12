@@ -291,7 +291,21 @@ test("actual saved cases execute independently, survive restart and respect acce
     input,
     Buffer.from(expected.toString().replace('"code": "A1"', '"code": "B2"')),
   );
-  await run(page, "failed", semanticCase);
+  const semanticRun = await run(page, "failed", semanticCase);
+  const result = region(page).getByRole("region", {
+    name: "Regression run result",
+    exact: true,
+  });
+  await expect(result).toContainText(semanticRun);
+  await expect(result).toContainText("Completed · Attempt");
+  await expect(result).toContainText("Wrong expected code · Version 1");
+  await expect(result).toContainText(
+    `First different byte: ${expected.indexOf("A1")}`,
+  );
+  await expect(result.locator(".marked")).toHaveText([
+    '"code": "B2",',
+    '"code": "A1",',
+  ]);
   await page.getByRole("tab", { name: "Diff", exact: true }).click();
   await expect(page.locator(".wb-diff")).toContainText('"code": "B2"');
   await expect(page.locator(".wb-diff")).toContainText('"code": "A1"');

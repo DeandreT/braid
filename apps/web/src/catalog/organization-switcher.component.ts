@@ -107,7 +107,7 @@ type Choices =
       border: 1px solid transparent;
       border-radius: 4px;
       background: transparent;
-      color: #213b34;
+      color: var(--text);
       text-align: left;
       cursor: pointer;
     }
