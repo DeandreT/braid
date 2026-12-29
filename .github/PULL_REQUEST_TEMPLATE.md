@@ -27,17 +27,18 @@ CONTRIBUTING.md for setup, verification commands and evidence rules.
 
 ## Validation
 
-<!-- List exact commands or manual checks run on the current head, their
-     results and any skipped lanes or limits. Distinguish synthetic fixtures
-     and mocks from real PostgreSQL, Docker, native worker, browser or
+<!-- Summarize the automated and manual checks run for the current head, their
+     results and any skipped lanes or limits; link detailed proof when helpful
+     instead of pasting raw command dumps. Distinguish synthetic fixtures and
+     mocks from real PostgreSQL, Docker, native worker, browser or
      external-service runs. Formatting and type-checks alone do not prove
      runtime behavior. -->
 
-**Live run:** <!-- For user-reachable changes, name the runtime/host profile
+**Live run:** <!-- For user-reachable changes, name the runtime or host profile
 (`Development`, `Session`, packaged server, endpoint, worker or browser), OS,
 steps taken and what you observed, including reload, error or refusal paths
-when relevant. For docs-only changes, state what you verified in the rendered
-output, links and commands. -->
+when relevant. For docs-only changes, summarize what you verified in the
+rendered output, links and referenced commands. -->
 
 ## Visual and performance evidence
 
@@ -53,9 +54,6 @@ output, links and commands. -->
 
 ## Known problems
 
-None
-
-<!-- Resolve problems found while building before marking this PR ready, and
-     leave "None" only when no known problem remains. If anything failed, was
-     skipped or could not be exercised on a required runtime, state the gap
-     here and keep the PR in draft or open an issue. -->
+<!-- Fix problems found in scope before requesting review. Write "None" only
+     when no known problems or unverified gaps remain; otherwise plainly state
+     any failure, skip or unexercised runtime or environment. -->

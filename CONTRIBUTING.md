@@ -68,19 +68,19 @@ proxies `/api` to a separately running API. Use the packaged server origin on
 ## Verify affected paths
 
 Run the checks that match what your diff touches from the repository root, and
-record their actual results and limits on the current commit. Type-checking and
+summarize their results and limits on the current commit. Type-checking and
 formatting alone do not prove runtime behavior.
 
 | Area changed | Commands |
 | --- | --- |
 | Frontend, formatting, contracts, pure fixtures, doc images | `bun run check` |
-| Python CI, browser-launcher and build-worker helpers (Linux) | `bun run check:tooling` |
+| Python CI, test-group audit, browser-launcher and build-worker helpers (Linux) | `bun run check:tooling` |
 | Documentation image rules only | `bun run check:docs-images` |
 | C# formatting | `dotnet format dotnet/Braid.slnx --verify-no-changes --no-restore` |
-| OpenAPI and generated Angular types | `bun run contracts:generate`, `bun run contracts:check`, `git diff --exit-code -- contracts apps/web/src/api/generated.ts` |
-| Managed fast backend subset (requires Release build) | `bun run test` (alias for `python3 tools/ci/run_tests.py --group fast`) |
-| Scoped or full backend suite (requires Release build) | `python3 tools/ci/run_tests.py --group NAME` or `python3 tools/ci/run_tests.py` |
-| Single backend test class | `dotnet test dotnet/tests/Braid.Tests/Braid.Tests.csproj --configuration Release --no-build --no-restore --filter FullyQualifiedName~<ClassName>` |
+| OpenAPI and generated Angular types | After `dotnet restore dotnet/Braid.slnx --locked-mode` and `dotnet build dotnet/Braid.slnx --configuration Release --no-restore`: `bun run contracts:generate` and `bun run contracts:check`; run `git diff --exit-code -- contracts apps/web/src/api/generated.ts` after committing intended updates or when APIs should not change |
+| Local backend group selection (requires Release build and current test-group audit) | `bun run test` (alias for `python3 tools/ci/run_tests.py --group fast`) or `python3 tools/ci/run_tests.py --group NAME` |
+| Non-grouped full backend suite (requires Release build) | `python3 tools/ci/run_tests.py` |
+| Focused backend test class (requires Release build) | `dotnet test dotnet/tests/Braid.Tests/Braid.Tests.csproj --configuration Release --no-build --no-restore --filter FullyQualifiedName~<ClassName>` |
 | Native Rust engines (`engines/ferrule-host`, `engines/compile-sandbox`) | `cargo +1.98.1 fmt --manifest-path <Cargo.toml> --check`, `cargo +1.98.1 clippy --manifest-path <Cargo.toml> --all-targets --locked -- -D warnings`, `cargo +1.98.1 test --manifest-path <Cargo.toml> --locked` (`--release` for `compile-sandbox`) |
 | Native PDF test prerequisite (`engines/spec-pdf-worker`) | `cargo +1.98.1 build --manifest-path engines/spec-pdf-worker/Cargo.toml --release --locked` |
 | Browser scenarios (Linux, isolated display) | `bun run test:browser` with pinned Chrome for Testing `157.0.8090.0` in `BRAID_CHROMIUM_EXECUTABLE` |
@@ -94,12 +94,29 @@ host publications and group boundaries. `bun run test` covers only the small
 isolated virtual display — never run headed Playwright on an active desktop
 display.
 
-When changing HTTP routes or DTOs, rebuild the hosts, regenerate
-`contracts/*.json` and `apps/web/src/api/generated.ts`, and commit those updates
-([Updating API contracts](docs/development.md#updating-api-contracts)). When
-changing user-visible behavior documented in the in-app guide, update
-`docs/user-guide/` in the same pull request, keeping its closed image-free
-Markdown subset ([Help authoring](docs/help.md)).
+When changing .NET inputs hashed by `tools/ci/test_groups.py` (`.cs`,
+`.csproj`, `.props`, `.targets` or `.slnx` under `dotnet/`, sources linked into
+`Braid.Tests.csproj`, or `global.json`), review affected test classes, helpers,
+attributes, initializers and prerequisites per
+[Maintaining the classification](tools/ci/test-groups.md#maintaining-the-classification),
+update `tools/ci/test_groups.py` after that review (never refresh
+`AUDITED_SOURCE_SHA256` without auditing), and verify with
+`bun run check:tooling` plus the relevant local group selection (including
+`bun run test`). Non-grouped full runs (`python3 tools/ci/run_tests.py`), CI
+shards and focused `dotnet test --filter` runs bypass local group selection and
+its audit, while `--group` runs and `bun run test` enforce both the audit and
+group prerequisites.
+
+When changing HTTP routes or DTOs, restore and build `dotnet/Braid.slnx` in
+Release to export updated `contracts/*.json`, run `bun run contracts:generate`
+and `bun run contracts:check`, and commit `contracts/*.json` and
+`apps/web/src/api/generated.ts` before checking for remaining drift with
+`git diff --exit-code -- contracts apps/web/src/api/generated.ts`
+([Updating API contracts](docs/development.md#updating-api-contracts)). For
+changes that should not alter API contracts, run that drift check directly after
+the Release build. When changing user-visible behavior documented in the in-app
+guide, update `docs/user-guide/` in the same pull request, keeping its closed
+image-free Markdown subset ([Help authoring](docs/help.md)).
 
 ## Pull requests
 
@@ -116,13 +133,15 @@ with concrete, current evidence for the pull request head:
   `Braid.DocumentWorker`, Rust engines, `contracts/`, PostgreSQL, private
   storage, `docs/user-guide/`). State what you exercised on each affected
   surface or why it shares an already-exercised path.
-- **Validation and live run.** Report exact checks run on the current head,
-  their outcomes and any skipped or unrun lanes. Distinguish synthetic fixtures
-  and mocks from real PostgreSQL, Docker, native worker, browser or external
-  service runs. For user-reachable changes, run the built app on the changed
-  path and report the runtime/host profile, OS, action and observation,
-  including reload, error or refusal paths when relevant. For docs-only changes,
-  state what you checked in the rendered output, links and commands.
+- **Validation and live run.** Summarize the checks run for the current head,
+  their results, any skipped or unrun lanes and their limits; link detailed
+  proof elsewhere when helpful instead of pasting raw command dumps. Distinguish
+  synthetic fixtures and mocks from real PostgreSQL, Docker, native worker,
+  browser or external-service runs. For user-reachable changes, run the built
+  app on the changed path and report the runtime or host profile, OS, action
+  and observation, including reload, error or refusal paths when relevant. For
+  docs-only changes, summarize what you verified in the rendered output, links
+  and referenced commands.
 - **Visual and performance evidence.** For user-visible UI changes, attach
   current before and after screenshots from the running app directly to the PR
   description (never commit PR screenshots, recordings, logs or traces to the
@@ -134,10 +153,10 @@ with concrete, current evidence for the pull request head:
   after measurements stating the workload, environment and method. Refresh
   evidence after code changes that alter what it shows, or note why it still
   applies.
-- **Known problems.** Resolve issues you find while building before marking a
-  pull request ready, and leave `None` only when no known problem remains. If a
-  required runtime or environment cannot be exercised, state that gap clearly
-  instead of claiming coverage, and keep the PR in draft or open an issue.
+- **Known problems.** Fix problems you find in scope before requesting review.
+  Write `None` only when no known problems or unverified gaps remain; otherwise
+  state any failure, skip or unexercised runtime or environment plainly instead
+  of claiming coverage.
 
 See [Architecture](docs/architecture.md) for module boundaries across `apps/`,
 `dotnet/`, `engines/`, `contracts/`, `migrations/`, `deploy/` and `tools/`.
